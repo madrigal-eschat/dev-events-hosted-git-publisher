@@ -216,11 +216,17 @@ fn apply_transition(requests: &mut BTreeMap<String, TrackedPr>, record: &PrTrans
             return false;
         }
 
-        if record.occurred_at >= tracked.observed_at {
+        let merge = record.action == PrAction::Merged;
+        if merge || record.occurred_at >= tracked.observed_at {
             if tracked.observed.pr.state == PrState::Merged {
                 return false;
             }
-            tracked.observe(record.observed.clone(), record.occurred_at);
+            let observed_at = tracked.observed_at.max(record.occurred_at);
+            let changed_at = tracked.changed_at.max(record.occurred_at);
+            tracked.observe(record.observed.clone(), observed_at);
+            if merge {
+                tracked.changed_at = changed_at;
+            }
         } else {
             tracked
                 .seen_revisions

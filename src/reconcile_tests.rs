@@ -731,3 +731,31 @@ fn delayed_native_chain_matches_equal_timestamps_in_provider_order() {
     );
     assert!(delayed.events.is_empty());
 }
+
+#[test]
+fn delayed_merge_is_terminal_even_when_the_snapshot_omits_the_pull_request() {
+    let open = pr(PrState::Open, Some("a"), None);
+    let merged = pr(PrState::Merged, None, None);
+    let seed = poll(
+        &RepoState::default(),
+        10,
+        None,
+        pulls(Some(open.clone()), vec![]),
+    );
+    let interim = poll(&seed.next_state, 20, None, pulls(Some(open), vec![]));
+    let late = poll(
+        &interim.next_state,
+        30,
+        None,
+        pulls(
+            None,
+            vec![action("merge", 15, PrAction::Merged, merged.clone())],
+        ),
+    );
+    assert_eq!(kinds(&late), [EventKind::Merged]);
+    let tracked = &late.next_state.pulls.requests["42"];
+    assert_eq!(tracked.observed.pr.state, PrState::Merged);
+    assert_eq!(tracked.observed_at, at(20));
+    let confirmed = poll(&late.next_state, 40, None, pulls(Some(merged), vec![]));
+    assert!(confirmed.events.is_empty());
+}

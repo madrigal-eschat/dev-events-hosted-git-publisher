@@ -129,6 +129,10 @@ pub struct InferredTransition {
 /// Each stream is present only when the adapter can commit its complete read.
 #[derive(Clone, Debug)]
 pub struct RepoObservation {
+    /// Time at which the adapter started the read, before fetching either stream.
+    /// History timestamps at or before this time on an initial read or strategy
+    /// change are treated as baseline activity. Coarse timestamps or clock
+    /// skew can make events near that boundary indistinguishable.
     pub observed_at: OffsetDateTime,
     pub pushes: Option<PushObservation>,
     pub pulls: Option<PullObservation>,
@@ -143,6 +147,7 @@ pub enum PushObservation {
 #[derive(Clone, Debug, Default)]
 pub struct NativePushes {
     /// One record per native push, including pushes that touch multiple refs.
+    /// For equal timestamps, supply records in provider order, oldest first.
     pub records: Vec<NativePush>,
     /// The adapter established that the previous cursor fell outside available history.
     pub gap: bool,
@@ -156,8 +161,12 @@ pub struct NativePush {
 
 #[derive(Clone, Debug, Default)]
 pub struct PullObservation {
+    /// Current state, fetched after history or checked against provider freshness
+    /// or revision information. Omit a request when its snapshot is known stale
+    /// and its current state cannot be resolved. Missing entries preserve state.
     pub snapshot: BTreeMap<String, ObservedPr>,
     /// Reliable actions only. Adapters leave unsupported actions to snapshot reconciliation.
+    /// For equal timestamps, supply records in provider order, oldest first.
     pub transitions: Vec<PrTransition>,
     /// The adapter established that the previous cursor fell outside available history.
     pub gap: bool,
@@ -167,6 +176,9 @@ pub struct PullObservation {
 pub struct ObservedPr {
     pub pr: Pr,
     /// Optional identity shared by an action and its corresponding snapshot revision.
+    /// Supply an identity unique to the logical state and head revision, including
+    /// across repeated head SHAs. Use `None` when the only evidence is a head SHA
+    /// or a coarse update timestamp.
     pub revision: Option<String>,
 }
 
