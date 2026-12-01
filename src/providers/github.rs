@@ -235,7 +235,11 @@ impl Github {
                     .is_some_and(|(updated, created)| updated < created)
                     && tracked.observed.pr.state != snapshot.pr.state
             });
-            if !stale {
+            let historical_terminal = !prior.pulls.requests.contains_key(&number)
+                && baseline.is_some_and(|baseline| {
+                    pull.historical_terminal(&snapshot, &transitions, baseline)
+                });
+            if !stale && !historical_terminal {
                 observation.snapshot.insert(number, snapshot);
             }
             observation.transitions.extend(transitions);
@@ -399,6 +403,8 @@ struct Pull {
     #[serde(default, with = "time::serde::rfc3339::option")]
     merged_at: Option<OffsetDateTime>,
     #[serde(default, with = "time::serde::rfc3339::option")]
+    closed_at: Option<OffsetDateTime>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
     created_at: Option<OffsetDateTime>,
     #[serde(default, with = "time::serde::rfc3339::option")]
     updated_at: Option<OffsetDateTime>,
@@ -439,6 +445,29 @@ impl Pull {
             "closed" => Ok(PrState::Closed),
             _ => Err(Error::permanent("unknown GitHub pull state")),
         }
+    }
+
+    fn historical_terminal(
+        &self,
+        snapshot: &ObservedPr,
+        transitions: &[PrTransition],
+        baseline: OffsetDateTime,
+    ) -> bool {
+        // An old terminal PR may return in the updated window after a title,
+        // label or comment changes. Require evidence that it became terminal
+        // after the baseline. Ties at GitHub's timestamp precision are treated
+        // as historical, consistent with native event reconciliation.
+        let (action, occurred_at) = match snapshot.pr.state {
+            PrState::Open => return false,
+            PrState::Closed => (PrAction::Closed, self.closed_at),
+            PrState::Merged => (PrAction::Merged, self.merged_at),
+        };
+        occurred_at
+            .or(self.created_at)
+            .is_none_or(|at| at <= baseline)
+            && !transitions
+                .iter()
+                .any(|event| event.action == action && event.occurred_at > baseline)
     }
 
     fn snapshot(&self) -> Result<ObservedPr, Error> {
@@ -764,6 +793,67 @@ mod tests {
         ));
         first_page_available.store(false, Ordering::SeqCst);
         assert_eq!(github.pulls(&repo, &prior).await.unwrap().snapshot.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn untracked_terminal_snapshots_require_post_baseline_lifecycle_evidence() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+        let server = MockServer::start().await;
+        let old = "2026-01-01T00:00:00Z";
+        let recent = "2026-01-01T00:05:00Z";
+        Mock::given(path("/repos/owner/project/pulls"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"number": 1, "state": "closed", "merged": false, "created_at": old, "closed_at": old, "updated_at": recent, "head": {}, "base": {}},
+                {"number": 2, "state": "closed", "created_at": old, "closed_at": old, "merged_at": old, "updated_at": recent, "head": {}, "base": {}},
+                {"number": 3, "state": "closed", "merged": false, "created_at": old, "closed_at": recent, "updated_at": recent, "head": {}, "base": {}},
+                {"number": 4, "state": "closed", "created_at": old, "merged_at": recent, "updated_at": recent, "head": {}, "base": {}},
+                {"number": 5, "state": "closed", "merged": false, "updated_at": recent, "head": {}, "base": {}},
+                {"number": 6, "state": "closed", "merged": false, "updated_at": recent, "head": {}, "base": {}}
+            ])))
+            .mount(&server).await;
+        Mock::given(path("/repos/owner/project/issues/6/timeline"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"id": 100, "event": "closed", "created_at": recent}
+            ])))
+            .mount(&server)
+            .await;
+        let github = Github {
+            instance: "test".into(),
+            http: Http::new(
+                Url::parse(&server.uri()).unwrap(),
+                HeaderMap::new(),
+                Duration::from_secs(2),
+            )
+            .unwrap(),
+        };
+        let repo = Repo::new(
+            RepoKey {
+                provider: Provider::Github,
+                instance: "test".into(),
+                id: "42".into(),
+            },
+            Url::parse("https://github.example/owner/project").unwrap(),
+            "owner/project".into(),
+        )
+        .unwrap();
+        let mut prior = RepoState::default();
+        prior.pulls.baseline = Some(
+            OffsetDateTime::parse(
+                "2026-01-01T00:02:00Z",
+                &time::format_description::well_known::Rfc3339,
+            )
+            .unwrap(),
+        );
+        let observation = github.pulls(&repo, &prior).await.unwrap();
+        assert_eq!(
+            observation
+                .snapshot
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["3", "4", "6"]
+        );
     }
 
     #[tokio::test]
