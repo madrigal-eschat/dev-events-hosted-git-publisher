@@ -82,8 +82,10 @@ impl fmt::Debug for Secret {
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
-    #[error("invalid TOML configuration: {0}")]
-    Toml(#[from] toml::de::Error),
+    #[error("invalid TOML configuration at line {line}, column {column}")]
+    TomlAt { line: usize, column: usize },
+    #[error("invalid TOML configuration")]
+    Toml,
     #[error("{0}")]
     Invalid(String),
 }
@@ -93,7 +95,25 @@ impl Config {
         input: &str,
         lookup_env: impl Fn(&str) -> Option<String>,
     ) -> Result<Self, ConfigError> {
-        let raw: RawConfig = toml::from_str(input)?;
+        let raw: RawConfig = toml::from_str(input).map_err(|error| {
+            let Some(span) = error.span() else {
+                return ConfigError::Toml;
+            };
+            let mut line = 1;
+            let mut column = 1;
+            for (_, ch) in input
+                .char_indices()
+                .take_while(|(offset, _)| *offset < span.start)
+            {
+                if ch == '\n' {
+                    line += 1;
+                    column = 1;
+                } else {
+                    column += 1;
+                }
+            }
+            ConfigError::TomlAt { line, column }
+        })?;
         if raw.database.as_os_str().is_empty() {
             return Err(invalid("database must be a nonempty path"));
         }
@@ -269,8 +289,12 @@ struct RawRepository {
 
 impl RawRepository {
     fn validate(self) -> Result<RepositoryConfig, ConfigError> {
-        if self.path.trim().is_empty() {
-            return Err(invalid("repository path must be nonempty"));
+        if self
+            .path
+            .split('/')
+            .any(|segment| segment.trim().is_empty())
+        {
+            return Err(invalid("repository path components must be nonempty"));
         }
         if self.omit_subject && self.subject.is_some() {
             return Err(invalid("subject and omit_subject are mutually exclusive"));

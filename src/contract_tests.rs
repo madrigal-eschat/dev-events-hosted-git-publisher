@@ -222,3 +222,28 @@ fn rejects_non_web_repository_urls() {
         assert!(matches!(event, Err(crate::events::InvalidRepositoryUrl)));
     }
 }
+
+#[test]
+fn toml_diagnostics_do_not_include_values() {
+    for replacement in [
+        "port = 1883\npassword = 'private-value'",
+        "port = 'private-value'",
+    ] {
+        let input = EXAMPLE.replace("port = 1883", replacement);
+        let error = Config::parse(&input, |_| None).unwrap_err();
+        assert!(!error.to_string().contains("private-value"));
+        assert!(!format!("{error:?}").contains("private-value"));
+        assert!(error.to_string().contains("line "));
+    }
+}
+
+#[test]
+fn repository_paths_require_nonempty_components() {
+    for path in ["org//repo", "/org/repo", "org/repo/", "org/ /repo"] {
+        let input = EXAMPLE.replace("rust-lang/rust", path);
+        assert!(Config::parse(&input, |_| None).is_err(), "{path}");
+    }
+    let input = EXAMPLE.replace("rust-lang/rust", "org/group/repo");
+    let config = Config::parse(&input, |_| None).unwrap();
+    assert_eq!(config.providers[0].repositories[0].path, "org/group/repo");
+}
