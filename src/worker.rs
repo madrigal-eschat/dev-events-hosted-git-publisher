@@ -273,11 +273,12 @@ impl Poll {
         }
         if proposal.next_state != prior.state || !proposal.events.is_empty() {
             let mut rows = Vec::with_capacity(proposal.events.len());
+            let created_at = OffsetDateTime::now_utc();
             for draft in proposal.events {
                 let id = Uuid::new_v4();
                 let event = CloudEvent::new(
                     id,
-                    OffsetDateTime::now_utc(),
+                    created_at,
                     key.provider,
                     self.repo.web_url(),
                     &self.repository,

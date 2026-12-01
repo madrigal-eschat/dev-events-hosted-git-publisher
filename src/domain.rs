@@ -104,6 +104,8 @@ pub struct RepoState {
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PullState {
     pub baseline: Option<OffsetDateTime>,
+    #[serde(default)]
+    pub last_complete_at: Option<OffsetDateTime>,
     pub history: History,
     pub requests: BTreeMap<String, TrackedPr>,
 }

@@ -17,7 +17,10 @@ fn loads_example_without_secrets() {
     assert_eq!(config.mqtt.topic, "dev-events");
     assert!(!config.http.enabled);
     assert_eq!(config.providers[0].kind, Provider::Github);
-    assert_eq!(config.providers[0].repositories[0].path, "rust-lang/rust");
+    assert_eq!(
+        config.providers[0].repositories[0].path,
+        "github/rest-api-description"
+    );
 }
 
 #[test]
@@ -28,7 +31,7 @@ fn rejects_invalid_configuration() {
             "max_concurrent_refreshes = 0",
         ),
         ("port = 1883", "port = 0"),
-        ("poll_interval_seconds = 60", "poll_interval_seconds = 0"),
+        ("poll_interval_seconds = 300", "poll_interval_seconds = 0"),
         ("github-public", "github/public"),
         (
             "https://api.github.com/",
@@ -38,7 +41,7 @@ fn rejects_invalid_configuration() {
         ("https://api.github.com/", "https://@api.github.com/"),
         ("https://api.github.com/", "https:api.github.com"),
         ("https://api.github.com/", "ftp://api.github.com/"),
-        ("rust-lang/rust", " "),
+        ("github/rest-api-description", " "),
         ("omit_pr_fields = []", "omit_pr_fields = ['title']"),
         ("omit_pr_fields = []", "typo = true"),
         (
@@ -73,8 +76,8 @@ fn rejects_invalid_configuration() {
 #[test]
 fn resolves_secrets_by_environment_name_and_redacts_debug() {
     let input = EXAMPLE.replace(
-        "poll_interval_seconds = 60",
-        "poll_interval_seconds = 60\ntoken_env = 'PUBLISHER_TOKEN'",
+        "poll_interval_seconds = 300",
+        "poll_interval_seconds = 300\ntoken_env = 'PUBLISHER_TOKEN'",
     );
     let config = Config::parse(&input, |name| {
         assert_eq!(name, "PUBLISHER_TOKEN");
@@ -240,10 +243,10 @@ fn toml_diagnostics_do_not_include_values() {
 #[test]
 fn repository_paths_require_nonempty_components() {
     for path in ["org//repo", "/org/repo", "org/repo/", "org/ /repo"] {
-        let input = EXAMPLE.replace("rust-lang/rust", path);
+        let input = EXAMPLE.replace("github/rest-api-description", path);
         assert!(Config::parse(&input, |_| None).is_err(), "{path}");
     }
-    let input = EXAMPLE.replace("rust-lang/rust", "org/group/repo");
+    let input = EXAMPLE.replace("github/rest-api-description", "org/group/repo");
     let config = Config::parse(&input, |_| None).unwrap();
     assert_eq!(config.providers[0].repositories[0].path, "org/group/repo");
 }

@@ -23,6 +23,10 @@ use super::{
     http::{Error, Http, PageEnd, Pages, Pagination},
 };
 
+// GitHub sorts pull requests by updated_at at second resolution. Overlap
+// successful reads to cover equal timestamps and delayed API views.
+const PULL_OVERLAP: time::Duration = time::Duration::minutes(5);
+
 pub struct Github {
     instance: String,
     http: Http,
@@ -46,7 +50,8 @@ impl Github {
         }
         Ok(Self {
             instance: config.key.clone(),
-            http: Http::new(config.api_base.clone(), headers, Duration::from_secs(15))?,
+            http: Http::new(config.api_base.clone(), headers, Duration::from_secs(15))?
+                .with_github_rate_limits(),
         })
     }
 
@@ -88,7 +93,7 @@ impl Github {
             .await;
         match pages {
             Ok(pages) => Ok(PushObservation::Native(native_pushes(pages, history))),
-            Err(error) if !read_page && activity_unavailable(&error) => {
+            Err(error) if !read_page && activity_unavailable(&error, continuing) => {
                 // Complete reads verify that the repository contents are accessible.
                 let (branches, tags) = tokio::join!(
                     self.refs(repo, "branches", "heads"),
@@ -131,14 +136,29 @@ impl Github {
     }
 
     async fn pulls(&self, repo: &Repo, prior: &RepoState) -> Result<PullObservation, Error> {
+        let baseline = prior.pulls.baseline;
+        let since = prior
+            .pulls
+            .last_complete_at
+            .or(baseline)
+            .and_then(|at| at.checked_sub(PULL_OVERLAP));
         let mut endpoint = self.repo_endpoint(repo.path(), &["pulls"])?;
         endpoint
             .query_pairs_mut()
-            .append_pair("state", "all")
+            .append_pair("state", if baseline.is_none() { "open" } else { "all" })
+            .append_pair("sort", "updated")
+            .append_pair("direction", "desc")
             .append_pair("per_page", "100");
         let pages = self
             .http
-            .pages::<Pull>(endpoint, Pagination::Link, |_| false)
+            .pages::<Pull>(endpoint, Pagination::Link, |page| {
+                since.is_some_and(|cutoff| {
+                    page.last()
+                        .and_then(|pull| pull.updated_at)
+                        .is_some_and(|at| at < cutoff)
+                        && page.iter().all(|pull| pull.updated_at.is_some())
+                })
+            })
             .await?;
         let mut observation = PullObservation::default();
         let mut seen = BTreeSet::new();
@@ -147,19 +167,27 @@ impl Github {
             if !seen.insert(pull.number) {
                 return Err(Error::permanent("GitHub pull moved during pagination"));
             }
-            let mut endpoint = self.repo_endpoint(repo.path(), &["issues", &number, "timeline"])?;
-            endpoint.query_pairs_mut().append_pair("per_page", "100");
-            let history = self
-                .http
-                .pages::<TimelineEvent>(endpoint, Pagination::Link, |_| false)
-                .await;
-            let mut transitions = match history {
-                Ok(pages) => timeline(&number, pages.items)?,
-                Err(Error::Permanent {
-                    status: Some(StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED),
-                    ..
-                }) => Vec::new(),
-                Err(error) => return Err(error),
+            if since
+                .zip(pull.updated_at)
+                .is_some_and(|(since, updated)| updated < since)
+            {
+                continue;
+            }
+
+            // Older untracked requests were closed when the initial working
+            // set was taken. Their first appearance must follow a new update.
+            if !prior.pulls.requests.contains_key(&number)
+                && baseline
+                    .zip(pull.updated_at.or(pull.created_at))
+                    .is_some_and(|(baseline, updated)| updated <= baseline)
+            {
+                continue;
+            }
+
+            let mut transitions = if baseline.is_some() {
+                self.pull_timeline(repo, &number).await?
+            } else {
+                Vec::new()
             };
 
             if pull.needs_detail(&transitions) {
@@ -214,6 +242,27 @@ impl Github {
         }
         Ok(observation)
     }
+
+    async fn pull_timeline(&self, repo: &Repo, number: &str) -> Result<Vec<PrTransition>, Error> {
+        let mut endpoint = self.repo_endpoint(repo.path(), &["issues", number, "timeline"])?;
+        endpoint.query_pairs_mut().append_pair("per_page", "100");
+        let mut read_page = false;
+        let history = self
+            .http
+            .pages::<TimelineEvent>(endpoint, Pagination::Link, |_| {
+                read_page = true;
+                false
+            })
+            .await;
+        match history {
+            Ok(pages) => timeline(number, pages.items),
+            Err(Error::Permanent {
+                status: Some(StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED),
+                ..
+            }) if !read_page => Ok(Vec::new()),
+            Err(error) => Err(error),
+        }
+    }
 }
 
 #[async_trait]
@@ -246,18 +295,23 @@ impl Adapter for Github {
     }
 }
 
-fn activity_unavailable(error: &Error) -> bool {
-    matches!(
-        error,
+fn activity_unavailable(error: &Error, continuing: bool) -> bool {
+    match error {
         Error::Permanent {
-            status: Some(StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED),
+            status: Some(StatusCode::NOT_FOUND),
             ..
-        } | Error::Retryable {
+        } => !continuing,
+        Error::Permanent {
+            status: Some(StatusCode::METHOD_NOT_ALLOWED),
+            ..
+        }
+        | Error::Retryable {
             status: Some(StatusCode::NOT_IMPLEMENTED),
             retry_after: None,
             ..
-        }
-    )
+        } => true,
+        _ => false,
+    }
 }
 
 #[derive(Deserialize)]
@@ -270,8 +324,13 @@ struct Repository {
 #[derive(Deserialize)]
 struct Activity {
     id: u64,
+    #[serde(rename = "activity_type", alias = "push_type")]
     push_type: String,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(
+        rename = "timestamp",
+        alias = "pushed_at",
+        with = "time::serde::rfc3339"
+    )]
     pushed_at: OffsetDateTime,
 }
 
@@ -291,6 +350,18 @@ impl Activity {
 }
 
 fn native_pushes(pages: Pages<Activity>, history: &History) -> NativePushes {
+    // The unfiltered query includes every activity type. An exhausted view
+    // with no older item and no known ID cannot overlap the remembered anchor.
+    let gap = pages.end == PageEnd::Exhausted
+        && history.anchor.is_some()
+        && history.anchor_at.is_some_and(|anchor| {
+            pages.items.iter().all(|item| {
+                let id = item.id.to_string();
+                item.pushed_at >= anchor
+                    && history.anchor.as_deref() != Some(id.as_str())
+                    && !history.seen.contains(&id)
+            })
+        });
     let mut seen = BTreeSet::new();
     let mut records: Vec<_> = pages
         .items
@@ -306,13 +377,6 @@ fn native_pushes(pages: Pages<Activity>, history: &History) -> NativePushes {
         .collect();
     records.reverse();
     records.sort_by_key(|item| item.occurred_at);
-    let gap = pages.end == PageEnd::Exhausted
-        && history.anchor_at.is_some_and(|anchor| {
-            records
-                .first()
-                .is_some_and(|oldest| oldest.occurred_at > anchor)
-                && seen.is_disjoint(&history.seen)
-        });
     NativePushes { records, gap }
 }
 
@@ -582,6 +646,165 @@ mod tests {
         ));
         let observation = github.pushes(&repo, &RepoState::default()).await.unwrap();
         assert!(matches!(observation, PushObservation::Native(_)));
+    }
+
+    #[test]
+    fn exhausted_activity_reports_a_gap_when_the_anchor_has_fallen_out_of_view() {
+        let at = "2026-01-01T00:00:00Z";
+        let history = History {
+            anchor: Some("1".into()),
+            anchor_at: Some(
+                OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339).unwrap(),
+            ),
+            seen: BTreeSet::from(["1".into()]),
+        };
+        for (end, payload, expected) in [
+            (PageEnd::Exhausted, json!([]), true),
+            (
+                PageEnd::Exhausted,
+                json!([{"id": 2, "pushed_at": at, "push_type": "normal"}]),
+                true,
+            ),
+            (
+                PageEnd::Exhausted,
+                json!([{"id": 2, "pushed_at": at, "push_type": "unknown"}]),
+                true,
+            ),
+            (
+                PageEnd::Exhausted,
+                json!([{"id": 1, "pushed_at": at, "push_type": "normal"}]),
+                false,
+            ),
+            (
+                PageEnd::Exhausted,
+                json!([{"id": 2, "pushed_at": "2025-12-31T23:59:59Z", "push_type": "unknown"}]),
+                false,
+            ),
+            (
+                PageEnd::Overlap,
+                json!([{"id": 2, "pushed_at": at, "push_type": "normal"}]),
+                false,
+            ),
+        ] {
+            let items = serde_json::from_value(payload.clone()).unwrap();
+            assert_eq!(
+                native_pushes(Pages { items, end }, &history).gap,
+                expected,
+                "{end:?} {payload}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn timeline_falls_back_only_when_the_first_page_is_unavailable() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{path, query_param},
+        };
+
+        let server = MockServer::start().await;
+        let repo_route = "/repos/owner/project";
+        let timeline_route = format!("{repo_route}/issues/1/timeline");
+        Mock::given(path(repo_route))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": 42, "html_url": "https://github.example/owner/project"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(path(format!("{repo_route}/pulls")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"number": 1, "state": "open", "head": {"sha": "abc"}, "base": {}}
+            ])))
+            .mount(&server)
+            .await;
+        let first_page_available = Arc::new(AtomicBool::new(true));
+        let fixture_flag = first_page_available.clone();
+        let next = format!("<{timeline_route}?page=2>; rel=next");
+        Mock::given(path(&timeline_route))
+            .and(query_param("per_page", "100"))
+            .respond_with(move |_: &wiremock::Request| {
+                if fixture_flag.load(Ordering::SeqCst) {
+                    ResponseTemplate::new(200)
+                        .insert_header("Link", next.as_str())
+                        .set_body_json(json!([]))
+                } else {
+                    ResponseTemplate::new(404)
+                }
+            })
+            .mount(&server)
+            .await;
+        Mock::given(path(&timeline_route))
+            .and(query_param("page", "2"))
+            .respond_with(ResponseTemplate::new(405))
+            .mount(&server)
+            .await;
+
+        let github = Github {
+            instance: "test".into(),
+            http: Http::new(
+                Url::parse(&server.uri()).unwrap(),
+                HeaderMap::new(),
+                Duration::from_secs(2),
+            )
+            .unwrap(),
+        };
+        let repo = github.resolve("owner/project").await.unwrap();
+        let mut prior = RepoState::default();
+        prior.pulls.baseline = Some(OffsetDateTime::UNIX_EPOCH);
+        assert!(matches!(
+            github.pulls(&repo, &prior).await,
+            Err(Error::Permanent {
+                status: Some(StatusCode::METHOD_NOT_ALLOWED),
+                ..
+            })
+        ));
+        first_page_available.store(false, Ordering::SeqCst);
+        assert_eq!(github.pulls(&repo, &prior).await.unwrap().snapshot.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn github_secondary_rate_limit_without_headers_observes_documented_minimum() {
+        use crate::config::Config;
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+        let server = MockServer::start().await;
+        for (route, status, message) in [
+            ("limited", 403, "You have exceeded a secondary rate limit."),
+            ("overloaded", 429, "Too many requests"),
+            (
+                "denied",
+                403,
+                "Resource not accessible by personal access token",
+            ),
+        ] {
+            Mock::given(path(format!("/repos/test/{route}")))
+                .respond_with(
+                    ResponseTemplate::new(status).set_body_json(json!({"message": message})),
+                )
+                .mount(&server)
+                .await;
+        }
+        let example = include_str!("../../config.example.toml")
+            .replace("https://api.github.com/", &server.uri());
+        let config = Config::parse(&example, |_| None).unwrap();
+        let github = Github::new(&config.providers[0]).unwrap();
+        for route in ["limited", "overloaded"] {
+            let result = github.resolve(&format!("test/{route}")).await;
+            assert!(
+                matches!(result, Err(Error::Retryable { retry_after: Some(delay), .. }) if delay == Duration::from_secs(60))
+            );
+        }
+        assert!(matches!(
+            github.resolve("test/denied").await,
+            Err(Error::Permanent {
+                status: Some(StatusCode::FORBIDDEN),
+                ..
+            })
+        ));
     }
 
     #[test]

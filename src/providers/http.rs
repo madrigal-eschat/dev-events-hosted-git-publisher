@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reqwest::header::{HOST, HeaderMap, LINK, RETRY_AFTER};
-use reqwest::{Client, StatusCode};
+use reqwest::{Client, Response, StatusCode};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use thiserror::Error;
@@ -71,6 +71,7 @@ pub struct Pages<T> {
 pub struct Http {
     client: Client,
     base: Url,
+    github_rate_limits: bool,
 }
 
 impl Http {
@@ -96,7 +97,16 @@ impl Http {
             .default_headers(headers)
             .build()
             .map_err(|_| Error::configuration("could not build HTTP client"))?;
-        Ok(Self { client, base })
+        Ok(Self {
+            client,
+            base,
+            github_rate_limits: false,
+        })
+    }
+
+    pub(super) fn with_github_rate_limits(mut self) -> Self {
+        self.github_rate_limits = true;
+        self
     }
 
     pub fn endpoint(&self, segments: &[&str]) -> Result<Url, Error> {
@@ -181,9 +191,14 @@ impl Http {
 
     async fn fetch<T: DeserializeOwned>(&self, url: Url) -> Result<(HeaderMap, T), Error> {
         self.check_target(&url)?;
-        let response = self.client.get(url).send().await.map_err(request_error)?;
+        let mut response = self.client.get(url).send().await.map_err(request_error)?;
         let status = response.status();
         if !status.is_success() {
+            if self.github_rate_limits
+                && let Some(error) = github_rate_limit(&mut response).await
+            {
+                return Err(error);
+            }
             return Err(status_error(status, response.headers()));
         }
         let headers = response.headers().clone();
@@ -496,11 +511,66 @@ fn request_error(error: reqwest::Error) -> Error {
     }
 }
 
+async fn github_rate_limit(response: &mut Response) -> Option<Error> {
+    let status = response.status();
+    if !matches!(
+        status,
+        StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS
+    ) {
+        return None;
+    }
+    let headers = response.headers();
+    let now = SystemTime::now();
+    let primary = headers
+        .get("x-ratelimit-remaining")
+        .is_some_and(|value| value == "0");
+    let retry = retry_after_header(headers, now)
+        .or_else(|| primary.then(|| retry_delay(headers, now)).flatten());
+    if !primary
+        && retry.is_none()
+        && status == StatusCode::FORBIDDEN
+        && !github_secondary_limit_message(response).await
+    {
+        return None;
+    }
+    Some(Error::Retryable {
+        context: "GitHub API rate limit exceeded",
+        status: Some(status),
+        retry_after: Some(retry.unwrap_or(Duration::from_secs(60))),
+    })
+}
+
+async fn github_secondary_limit_message(response: &mut Response) -> bool {
+    const LIMIT: usize = 4_096;
+    let mut body = Vec::new();
+    while let Ok(Some(chunk)) = response.chunk().await {
+        if chunk.len() > LIMIT - body.len() {
+            return false;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice::<Value>(&body)
+        .ok()
+        .is_some_and(|value| {
+            value["message"].as_str().is_some_and(|message| {
+                message
+                    .to_ascii_lowercase()
+                    .contains("secondary rate limit")
+            })
+        })
+}
+
 fn status_error(status: StatusCode, headers: &HeaderMap) -> Error {
     let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
     let limited_forbidden = status == StatusCode::FORBIDDEN
         && (headers.contains_key(RETRY_AFTER) || header("x-ratelimit-remaining") == Some("0"));
-    if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS || limited_forbidden {
+    if status.is_server_error()
+        || matches!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS | StatusCode::REQUEST_TIMEOUT
+        )
+        || limited_forbidden
+    {
         Error::Retryable {
             context: "temporary API response",
             status: Some(status),
@@ -514,7 +584,19 @@ fn status_error(status: StatusCode, headers: &HeaderMap) -> Error {
     }
 }
 
+fn retry_after_header(headers: &HeaderMap, now: SystemTime) -> Option<Duration> {
+    let value = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
+    if let Ok(seconds) = value.parse() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let date = httpdate::parse_http_date(value).ok()?;
+    Some(date.duration_since(now).unwrap_or_default())
+}
+
 fn retry_delay(headers: &HeaderMap, now: SystemTime) -> Option<Duration> {
+    if let Some(delay) = retry_after_header(headers, now) {
+        return Some(delay);
+    }
     let header = |name: &str| {
         headers
             .get(name)
@@ -522,14 +604,6 @@ fn retry_delay(headers: &HeaderMap, now: SystemTime) -> Option<Duration> {
             .map(str::trim)
     };
     let until = |deadline: SystemTime| deadline.duration_since(now).unwrap_or_default();
-    if let Some(value) = header(RETRY_AFTER.as_str()) {
-        if let Ok(seconds) = value.parse() {
-            return Some(Duration::from_secs(seconds));
-        }
-        if let Ok(date) = httpdate::parse_http_date(value) {
-            return Some(until(date));
-        }
-    }
     if let Some(date) =
         header("ratelimit-resettime").and_then(|value| httpdate::parse_http_date(value).ok())
     {

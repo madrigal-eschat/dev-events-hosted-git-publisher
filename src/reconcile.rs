@@ -107,6 +107,11 @@ fn reconcile_pulls(proposal: &mut Proposal, mut observation: PullObservation, no
     let pulls = &mut proposal.next_state.pulls;
     let seed = pulls.baseline.is_none();
     let baseline = *pulls.baseline.get_or_insert(now);
+    pulls.last_complete_at = Some(
+        pulls
+            .last_complete_at
+            .map_or(now, |previous| previous.max(now)),
+    );
     if observation.gap {
         clear_anchor(&mut pulls.history);
         if !seed {

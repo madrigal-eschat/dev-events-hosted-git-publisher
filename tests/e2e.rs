@@ -135,10 +135,10 @@ async fn github_fixture(server: &MockServer, stage: Arc<AtomicUsize>) {
         .and(query_param("direction", "desc"))
         .and(query_param("per_page", "100"))
         .respond_with(move |_: &Request| {
-            let older = json!({"id": 80, "push_type": "normal", "pushed_at": OLD});
+            let older = json!({"id": 80, "activity_type": "push", "timestamp": OLD});
             if activity_stage.load(Ordering::SeqCst) == 2 {
                 ResponseTemplate::new(200).set_body_json(json!([
-                    {"id": 81, "push_type": "force_push", "pushed_at": now()},
+                    {"id": 81, "activity_type": "force_push", "timestamp": now()},
                     older
                 ]))
             } else {
@@ -148,21 +148,48 @@ async fn github_fixture(server: &MockServer, stage: Arc<AtomicUsize>) {
         .mount(server)
         .await;
 
+    Mock::given(method("GET"))
+        .and(path("/repos/upstream/project/pulls"))
+        .and(query_param("state", "open"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            pull(1, "open", "a", OLD),
+            pull(3, "open", "a", OLD)
+        ])))
+        .expect(1)
+        .mount(server)
+        .await;
+
     let pull_stage = stage.clone();
     Mock::given(method("GET"))
         .and(path("/repos/upstream/project/pulls"))
         .and(query_param("state", "all"))
+        .and(query_param("sort", "updated"))
+        .and(query_param("direction", "desc"))
         .respond_with(move |_: &Request| {
             let stage = pull_stage.load(Ordering::SeqCst);
-            let mut pulls = vec![
-                pull(1, "open", if stage == 2 { "b" } else { "a" }),
-                pull(3, if stage == 2 { "closed" } else { "open" }, "a"),
-            ];
-            if stage > 0 {
-                pulls.push(pull(2, if stage == 2 { "closed" } else { "open" }, "a"));
-            }
-            ResponseTemplate::new(200).set_body_json(pulls)
+            let updated = now();
+            let mut pulls = match stage {
+                0 => Vec::new(),
+                1 => vec![pull(2, "open", "a", &updated)],
+                _ => vec![
+                    pull(1, "open", "b", &updated),
+                    pull(3, "closed", "a", &updated),
+                    pull(2, "closed", "a", &updated),
+                ],
+            };
+            // The replica includes an old, untracked open request. Neither
+            // this item nor the continuation should produce a historical event.
+            pulls.push(pull(4, "open", "a", OLD));
+            ResponseTemplate::new(200)
+                .set_body_json(pulls)
+                .insert_header("Link", "</repos/upstream/project/pulls?page=2>; rel=next")
         })
+        .mount(server)
+        .await;
+    Mock::given(path("/repos/upstream/project/pulls"))
+        .and(query_param("page", "2"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
         .mount(server)
         .await;
 
@@ -191,7 +218,7 @@ async fn github_fixture(server: &MockServer, stage: Arc<AtomicUsize>) {
             .await;
     }
     for number in [2, 3] {
-        let mut detail = pull(number, "closed", "a");
+        let mut detail = pull(number, "closed", "a", OLD);
         detail["merged"] = json!(number == 2);
         Mock::given(method("GET"))
             .and(path(format!("/repos/upstream/project/pulls/{number}")))
@@ -201,10 +228,11 @@ async fn github_fixture(server: &MockServer, stage: Arc<AtomicUsize>) {
     }
 }
 
-fn pull(number: u64, state: &str, head: &str) -> Value {
+fn pull(number: u64, state: &str, head: &str, updated_at: &str) -> Value {
     json!({
         "number": number,
         "state": state,
+        "updated_at": updated_at,
         "head": {"sha": head, "ref": "feature", "repo": {"html_url": "https://github.example/contributor/project"}},
         "base": {"ref": "main", "repo": {"html_url": REPO}}
     })

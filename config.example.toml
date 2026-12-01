@@ -17,12 +17,13 @@ bind = "127.0.0.1:8080"
 key = "github-public"
 kind = "github"
 api_base = "https://api.github.com/"
-poll_interval_seconds = 60
+poll_interval_seconds = 300
+# Set a token for private repositories or if polling volume exceeds the public API quota.
 # token_env = "DEVEVENTS_GITHUB_TOKEN"
 # webhook_secret_env = "DEVEVENTS_GITHUB_WEBHOOK_SECRET"
 
 [[providers.repositories]]
-path = "rust-lang/rust"
-# subject = "https://github.com/rust-lang/rust"
+path = "github/rest-api-description"
+# subject = "https://github.com/github/rest-api-description"
 omit_subject = false
 omit_pr_fields = []
