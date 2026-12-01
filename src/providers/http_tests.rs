@@ -354,3 +354,65 @@ async fn link_title_does_not_supply_a_continuation_relation() {
     assert_eq!(pages.items, [1]);
     assert_eq!(pages.end, PageEnd::Exhausted);
 }
+
+#[tokio::test]
+async fn rejects_inconsistent_numbered_page_headers_before_requesting_another_page() {
+    let server = MockServer::start().await;
+    for (requested, current, next, total) in [
+        ("1", "1", "3", "3"),
+        ("3", "3", "2", "4"),
+        ("1", "2", "3", "3"),
+        ("1", "1", "2", "1"),
+        ("1", "1", "", "2"),
+        ("2", "2", "", "1"),
+    ] {
+        Mock::given(path("/api/events"))
+            .and(query_param("page", requested))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json([1])
+                    .insert_header("x-page", current)
+                    .insert_header("x-next-page", next)
+                    .insert_header("x-total-pages", total),
+            )
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let http = client(&server);
+        let mut url = http.endpoint(&["events"]).unwrap();
+        url.query_pairs_mut().append_pair("page", requested);
+        let result = http.pages::<u32>(url, Pagination::Gitlab, |_| false).await;
+        assert!(matches!(result, Err(Error::Permanent { .. })));
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            1,
+            "requested={requested}, current={current}, next={next}, total={total}",
+        );
+        server.reset().await;
+    }
+}
+
+#[tokio::test]
+async fn malformed_link_relation_does_not_signal_history_exhaustion() {
+    let server = MockServer::start().await;
+    for relation in ["rel", "rel=", r#"rel="""#, r#"rel=" ""#, "rel==next"] {
+        Mock::given(path("/api/events"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json([1])
+                    .insert_header("link", format!("<?page=2>; {relation}").as_str()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let http = client(&server);
+        let url = http.endpoint(&["events"]).unwrap();
+        let result = http.pages::<u32>(url, Pagination::Link, |_| false).await;
+        assert!(
+            matches!(result, Err(Error::Permanent { .. })),
+            "accepted invalid relation {relation}",
+        );
+        server.reset().await;
+    }
+}

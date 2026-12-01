@@ -268,18 +268,26 @@ fn next_page(
     if matches!(pagination, Pagination::BodyNext { .. }) {
         return body_next.as_deref().map(join).transpose();
     }
-    if let Some(next) = link_next(headers)? {
-        return join(&next).map(Some);
+    let link = link_next(headers)?.as_deref().map(join).transpose()?;
+    if !matches!(pagination, Pagination::Gitlab | Pagination::Page { .. }) {
+        return Ok(link);
     }
-    if matches!(pagination, Pagination::Gitlab | Pagination::Page { .. }) {
-        return next_numbered_page(
-            url,
-            headers,
-            matches!(pagination, Pagination::Page { .. }),
-            empty,
-        );
+
+    let numbered = next_numbered_page(
+        url,
+        headers,
+        matches!(pagination, Pagination::Page { .. }),
+        empty,
+    )?;
+    if let Some(link) = link {
+        if (headers.contains_key("x-next-page") || headers.contains_key("x-total-pages"))
+            && numbered.as_ref().map(requested_page).transpose()? != Some(requested_page(&link)?)
+        {
+            return Err(Error::permanent("conflicting Link and numbered pagination"));
+        }
+        return Ok(Some(link));
     }
-    Ok(None)
+    Ok(numbered)
 }
 
 fn next_numbered_page(
@@ -289,22 +297,21 @@ fn next_numbered_page(
     empty: bool,
 ) -> Result<Option<Url>, Error> {
     let header = |name: &str| {
-        headers
-            .get(name)
+        let mut values = headers.get_all(name).iter();
+        let value = values
+            .next()
             .map(|value| {
                 value
                     .to_str()
                     .map_err(|_| Error::permanent("malformed pagination header"))
             })
-            .transpose()
+            .transpose()?;
+        if values.next().is_some() {
+            return Err(Error::permanent("duplicate pagination header"));
+        }
+        Ok(value)
     };
-    if let Some(next) = header("x-next-page")? {
-        return if next.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(numbered_url(url, parse_page(next)?)))
-        };
-    }
+    let next = header("x-next-page")?;
     let total = header("x-total-pages")?
         .map(|value| {
             value
@@ -312,26 +319,57 @@ fn next_numbered_page(
                 .map_err(|_| Error::permanent("malformed page count"))
         })
         .transpose()?;
-    if total.is_none() && (!fallback || headers.contains_key(LINK) || empty) {
+    let current = header("x-page")?;
+    let fallback = fallback && !headers.contains_key(LINK) && !empty;
+    if next.is_none() && total.is_none() && current.is_none() && !fallback {
         return Ok(None);
     }
-    let requested = url
-        .query_pairs()
-        .find(|(key, _)| key == "page")
-        .map_or(Ok(1), |(_, value)| parse_page(&value))?;
-    let current = header("x-page")?.map_or(Ok(requested), parse_page)?;
+
+    let requested = requested_page(url)?;
+    let current = current.map_or(Ok(requested), parse_page)?;
     if current != requested {
         return Err(Error::permanent(
             "response page does not match requested page",
         ));
     }
-    if total.is_some_and(|last| current >= last) {
-        return Ok(None);
+    let successor = current.checked_add(1);
+    let next_by_total = match total {
+        Some(0) if empty && current == 1 => None,
+        Some(last) if current > last => {
+            return Err(Error::permanent("response page exceeds page count"));
+        }
+        Some(last) if current < last => successor,
+        _ => None,
+    };
+    if let Some(next) = next {
+        let reported = if next.is_empty() {
+            None
+        } else {
+            Some(parse_page(next)?)
+        };
+        if (reported.is_some() && reported != successor)
+            || (total.is_some() && reported != next_by_total)
+        {
+            return Err(Error::permanent("inconsistent next page header"));
+        }
+        return Ok(reported.map(|page| numbered_url(url, page)));
     }
-    let next = current
-        .checked_add(1)
-        .ok_or_else(|| Error::permanent("page number overflow"))?;
+    if total.is_some() || !fallback {
+        return Ok(next_by_total.map(|page| numbered_url(url, page)));
+    }
+    let next = successor.ok_or_else(|| Error::permanent("page number overflow"))?;
     Ok(Some(numbered_url(url, next)))
+}
+
+fn requested_page(url: &Url) -> Result<u32, Error> {
+    let mut pairs = url.query_pairs().filter(|(key, _)| key == "page");
+    let page = pairs
+        .next()
+        .map_or(Ok(1), |(_, value)| parse_page(&value))?;
+    if pairs.next().is_some() {
+        return Err(Error::permanent("duplicate page number"));
+    }
+    Ok(page)
 }
 
 fn parse_page(value: &str) -> Result<u32, Error> {
@@ -367,17 +405,18 @@ fn link_next(headers: &HeaderMap) -> Result<Option<String>, Error> {
                 continue;
             }
             let params = params.strip_prefix(';').ok_or_else(malformed)?;
-            let relation_next = split_link_header(params, ';')?
-                .into_iter()
-                .filter_map(|param| param.trim().split_once('='))
-                .find(|(key, _)| key.trim().eq_ignore_ascii_case("rel"))
-                .is_some_and(|(_, value)| {
-                    value
-                        .trim()
-                        .trim_matches('"')
-                        .split_ascii_whitespace()
-                        .any(|rel| rel.eq_ignore_ascii_case("next"))
-                });
+            let mut relation = None;
+            for param in split_link_header(params, ';')? {
+                let param = param.trim();
+                let (key, value) = param.split_once('=').unwrap_or((param, ""));
+                if key.trim().eq_ignore_ascii_case("rel") {
+                    if relation.is_some() {
+                        return Err(malformed());
+                    }
+                    relation = Some(has_next_relation(value.trim())?);
+                }
+            }
+            let relation_next = relation.unwrap_or(false);
             if relation_next {
                 if next.is_some() || reference.is_empty() {
                     return Err(malformed());
@@ -385,6 +424,34 @@ fn link_next(headers: &HeaderMap) -> Result<Option<String>, Error> {
                 next = Some(reference.to_owned());
             }
         }
+    }
+    Ok(next)
+}
+
+fn has_next_relation(value: &str) -> Result<bool, Error> {
+    let malformed = || Error::permanent("malformed Link pagination header");
+    let value = if let Some(quoted) = value.strip_prefix('"') {
+        quoted.strip_suffix('"').ok_or_else(malformed)?
+    } else {
+        if value.contains(char::is_whitespace) {
+            return Err(malformed());
+        }
+        value
+    };
+    let mut next = false;
+    let mut relations = value.split_ascii_whitespace().peekable();
+    if relations.peek().is_none() {
+        return Err(malformed());
+    }
+    for relation in relations {
+        let registered = relation.starts_with(|ch: char| ch.is_ascii_alphabetic())
+            && relation
+                .bytes()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'.' | b'-'));
+        if !registered && Url::parse(relation).is_err() {
+            return Err(malformed());
+        }
+        next |= relation.eq_ignore_ascii_case("next");
     }
     Ok(next)
 }
