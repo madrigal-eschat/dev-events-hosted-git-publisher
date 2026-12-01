@@ -3,10 +3,18 @@
 pub mod config;
 pub mod domain;
 pub mod events;
+pub mod outbox;
 pub mod reconcile;
+pub mod store;
 
 #[cfg(test)]
 mod contract_tests;
 
 #[cfg(test)]
 mod reconcile_tests;
+
+#[cfg(test)]
+mod store_tests;
+
+#[cfg(test)]
+mod mqtt_tests;
