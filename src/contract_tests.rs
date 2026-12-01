@@ -1,0 +1,198 @@
+use crate::{
+    config::{Config, PrField, RepositoryConfig},
+    domain::{EventKind, PrFields, Provider},
+    events::CloudEvent,
+};
+use serde_json::json;
+use time::OffsetDateTime;
+use url::Url;
+use uuid::Uuid;
+
+const EXAMPLE: &str = include_str!("../config.example.toml");
+
+#[test]
+fn loads_example_without_secrets() {
+    let config = Config::parse(EXAMPLE, |_| None).unwrap();
+    assert_eq!(config.max_concurrent_refreshes, 4);
+    assert_eq!(config.mqtt.topic, "dev-events");
+    assert!(!config.http.enabled);
+    assert_eq!(config.providers[0].kind, Provider::Github);
+    assert_eq!(config.providers[0].repositories[0].path, "rust-lang/rust");
+}
+
+#[test]
+fn rejects_invalid_configuration() {
+    for (from, to) in [
+        (
+            "max_concurrent_refreshes = 4",
+            "max_concurrent_refreshes = 0",
+        ),
+        ("port = 1883", "port = 0"),
+        ("poll_interval_seconds = 60", "poll_interval_seconds = 0"),
+        ("github-public", "github/public"),
+        (
+            "https://api.github.com/",
+            "https://user:password@api.github.com/",
+        ),
+        ("https://api.github.com/", "https://api.github.com/?x#y"),
+        ("https://api.github.com/", "https://@api.github.com/"),
+        ("https://api.github.com/", "https:api.github.com"),
+        ("https://api.github.com/", "ftp://api.github.com/"),
+        ("rust-lang/rust", " "),
+        ("omit_pr_fields = []", "omit_pr_fields = ['title']"),
+        ("omit_pr_fields = []", "typo = true"),
+        (
+            "omit_subject = false",
+            "subject = 'https://example.com'\nomit_subject = true",
+        ),
+        ("omit_subject = false", "subject = 'file:///test'"),
+        ("topic = \"dev-events\"", "topic = 'dev-events/#'"),
+        ("topic = \"dev-events\"", "topic = 'dev+events'"),
+        ("port = 1883", "port = 1883\nusername_env = 'TEST_USER'"),
+    ] {
+        let bad = EXAMPLE.replace(from, to);
+        assert_ne!(EXAMPLE, bad, "{from}");
+        assert!(
+            Config::parse(&bad, |_| Some("test".into())).is_err(),
+            "{to}"
+        );
+    }
+    let topic = "é".repeat(32768);
+    let oversized = EXAMPLE.replace("topic = \"dev-events\"", &format!("topic = '{topic}'"));
+    assert!(Config::parse(&oversized, |_| None).is_err());
+    let nul = EXAMPLE.replace("topic = \"dev-events\"", r#"topic = "dev\u0000events""#);
+    assert!(Config::parse(&nul, |_| None).is_err());
+    let (root, provider) = EXAMPLE.split_once("[[providers]]").unwrap();
+    assert!(Config::parse(root, |_| None).is_err());
+    let no_repo = EXAMPLE.split_once("[[providers.repositories]]").unwrap().0;
+    assert!(Config::parse(no_repo, |_| None).is_err());
+    let duplicate = format!("{EXAMPLE}\n[[providers]]{provider}");
+    assert!(Config::parse(&duplicate, |_| None).is_err());
+}
+
+#[test]
+fn resolves_secrets_by_environment_name_and_redacts_debug() {
+    let input = EXAMPLE.replace(
+        "poll_interval_seconds = 60",
+        "poll_interval_seconds = 60\ntoken_env = 'PUBLISHER_TOKEN'",
+    );
+    let config = Config::parse(&input, |name| {
+        assert_eq!(name, "PUBLISHER_TOKEN");
+        Some("private-value".into())
+    })
+    .unwrap();
+    assert_eq!(
+        config.providers[0].token.as_ref().unwrap().expose(),
+        "private-value"
+    );
+    assert!(!format!("{config:?}").contains("private-value"));
+    assert!(Config::parse(&input, |_| None).is_err());
+}
+
+#[test]
+fn encodes_subject_and_push_payload() {
+    let config = Config::parse(EXAMPLE, |_| None).unwrap();
+    let mut repo = config
+        .providers
+        .into_iter()
+        .next()
+        .unwrap()
+        .repositories
+        .remove(0);
+    let url = Url::parse("https://git.example:8443/upstream/project").unwrap();
+    let fields = PrFields {
+        source_branch: Some("private".into()),
+        ..PrFields::default()
+    };
+    let id = Uuid::nil();
+    let event = |repo: &RepositoryConfig| {
+        serde_json::to_value(CloudEvent::new(
+            id,
+            OffsetDateTime::UNIX_EPOCH,
+            Provider::Github,
+            &url,
+            repo,
+            EventKind::Pushed,
+            &fields,
+        ))
+        .unwrap()
+    };
+    assert_eq!(
+        event(&repo),
+        json!({
+            "specversion": "1.0",
+            "id": id.to_string(),
+            "type": "devevents.vcs.pushed",
+            "sourcetype": "service",
+            "source": "service/github/git.example",
+            "subject": url.as_str(),
+            "time": "1970-01-01T00:00:00Z",
+            "data": {},
+        })
+    );
+    repo.subject = Some(Url::parse("https://example.com/hidden").unwrap());
+    assert_eq!(event(&repo)["subject"], "https://example.com/hidden");
+    repo.subject = None;
+    repo.omit_subject = true;
+    assert!(event(&repo).get("subject").is_none());
+}
+
+#[test]
+fn redacts_each_optional_field_and_emits_all_pr_types() {
+    let config = Config::parse(EXAMPLE, |_| None).unwrap();
+    let mut repo = config
+        .providers
+        .into_iter()
+        .next()
+        .unwrap()
+        .repositories
+        .remove(0);
+    let url = Url::parse("https://git.example/upstream/project").unwrap();
+    let fields = PrFields {
+        source_repo: Some("https://git.example/fork/project".into()),
+        source_branch: Some("feature".into()),
+        target_repo: Some(url.to_string()),
+        target_branch: Some("main".into()),
+    };
+    let encode = |repo: &RepositoryConfig, kind, fields: &PrFields| {
+        serde_json::to_value(CloudEvent::new(
+            Uuid::nil(),
+            OffsetDateTime::UNIX_EPOCH,
+            Provider::Gitlab,
+            &url,
+            repo,
+            kind,
+            fields,
+        ))
+        .unwrap()
+    };
+    for (kind, suffix) in [
+        (EventKind::Opened, "opened"),
+        (EventKind::Updated, "updated"),
+        (EventKind::Merged, "merged"),
+        (EventKind::Closed, "closed"),
+    ] {
+        let event = encode(&repo, kind, &fields);
+        assert_eq!(event["type"], format!("devevents.vcs.pullrequest.{suffix}"));
+        assert_eq!(event["data"].as_object().unwrap().len(), 4);
+    }
+    let omissions = [
+        (PrField::SourceRepo, "source_repo"),
+        (PrField::SourceBranch, "source_branch"),
+        (PrField::TargetRepo, "target_repo"),
+        (PrField::TargetBranch, "target_branch"),
+    ];
+    for (field, key) in omissions {
+        repo.omit_pr_fields = [field].into();
+        let event = encode(&repo, EventKind::Opened, &fields);
+        assert_eq!(event["data"].as_object().unwrap().len(), 3);
+        assert!(event["data"].get(key).is_none());
+    }
+    repo.omit_pr_fields = omissions.into_iter().map(|(field, _)| field).collect();
+    assert_eq!(encode(&repo, EventKind::Opened, &fields)["data"], json!({}));
+    repo.omit_pr_fields.clear();
+    assert_eq!(
+        encode(&repo, EventKind::Opened, &PrFields::default())["data"],
+        json!({})
+    );
+}

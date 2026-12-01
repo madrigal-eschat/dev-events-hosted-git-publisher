@@ -1,0 +1,28 @@
+database = "publisher.sqlite3"
+max_concurrent_refreshes = 4
+
+[mqtt]
+host = "127.0.0.1"
+port = 1883
+topic = "dev-events"
+client_id = "hosted-git-publisher"
+# username_env = "DEVEVENTS_MQTT_USERNAME"
+# password_env = "DEVEVENTS_MQTT_PASSWORD"
+
+[http]
+enabled = false
+bind = "127.0.0.1:8080"
+
+[[providers]]
+key = "github-public"
+kind = "github"
+api_base = "https://api.github.com/"
+poll_interval_seconds = 60
+# token_env = "DEVEVENTS_GITHUB_TOKEN"
+# webhook_secret_env = "DEVEVENTS_GITHUB_WEBHOOK_SECRET"
+
+[[providers.repositories]]
+path = "rust-lang/rust"
+# subject = "https://github.com/rust-lang/rust"
+omit_subject = false
+omit_pr_fields = []
