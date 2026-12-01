@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -81,6 +82,7 @@ pub struct Pr {
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct History {
     pub anchor: Option<String>,
+    pub anchor_at: Option<OffsetDateTime>,
     pub seen: BTreeSet<String>,
 }
 
@@ -89,4 +91,118 @@ pub struct History {
 pub enum PushState {
     Native,
     Refs(BTreeMap<String, String>),
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RepoState {
+    pub push: Option<PushState>,
+    pub push_history: History,
+    pub native_push_baseline: Option<OffsetDateTime>,
+    pub pulls: PullState,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PullState {
+    pub baseline: Option<OffsetDateTime>,
+    pub history: History,
+    pub requests: BTreeMap<String, TrackedPr>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TrackedPr {
+    pub observed: ObservedPr,
+    pub observed_at: OffsetDateTime,
+    pub seen_revisions: BTreeSet<String>,
+    pub inferred: Vec<InferredTransition>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct InferredTransition {
+    pub kind: EventKind,
+    pub head: Option<String>,
+    pub revision: Option<String>,
+    pub after: OffsetDateTime,
+    pub through: OffsetDateTime,
+}
+
+/// Each stream is present only when the adapter can commit its complete read.
+#[derive(Clone, Debug)]
+pub struct RepoObservation {
+    pub observed_at: OffsetDateTime,
+    pub pushes: Option<PushObservation>,
+    pub pulls: Option<PullObservation>,
+}
+
+#[derive(Clone, Debug)]
+pub enum PushObservation {
+    Native(NativePushes),
+    Refs(BTreeMap<String, String>),
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct NativePushes {
+    /// One record per native push, including pushes that touch multiple refs.
+    pub records: Vec<NativePush>,
+    /// The adapter established that the previous cursor fell outside available history.
+    pub gap: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct NativePush {
+    pub id: String,
+    pub occurred_at: OffsetDateTime,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PullObservation {
+    pub snapshot: BTreeMap<String, ObservedPr>,
+    /// Reliable actions only. Adapters leave unsupported actions to snapshot reconciliation.
+    pub transitions: Vec<PrTransition>,
+    /// The adapter established that the previous cursor fell outside available history.
+    pub gap: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ObservedPr {
+    pub pr: Pr,
+    /// Optional identity shared by an action and its corresponding snapshot revision.
+    pub revision: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PrTransition {
+    pub id: String,
+    pub pr_id: String,
+    pub occurred_at: OffsetDateTime,
+    pub action: PrAction,
+    pub observed: ObservedPr,
+}
+
+/// A normalized provider action with reliable event-time state and head evidence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PrAction {
+    Opened,
+    Reopened,
+    Updated,
+    Merged,
+    Closed,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EventDraft {
+    pub kind: EventKind,
+    pub fields: PrFields,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HistoryGap {
+    Push,
+    Pull,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Proposal {
+    pub next_state: RepoState,
+    pub events: Vec<EventDraft>,
+    pub gaps: Vec<HistoryGap>,
 }
