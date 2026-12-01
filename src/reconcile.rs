@@ -46,7 +46,7 @@ fn reconcile_pushes(proposal: &mut Proposal, observation: PushObservation, now: 
     let count = match observation {
         PushObservation::Native(mut native) => {
             let continuing = state.push == Some(PushState::Native);
-            let rebasing = !continuing || native.gap;
+            let rebasing = !continuing || native.gap || state.push_history.anchor.is_none();
             if rebasing {
                 clear_anchor(&mut state.push_history);
             }
@@ -127,16 +127,12 @@ fn reconcile_pulls(proposal: &mut Proposal, mut observation: PullObservation, no
         })
         .collect::<BTreeSet<_>>();
 
+    let rebasing = observation.gap || pulls.history.anchor.is_none();
     let unseen: Vec<_> = observation
         .transitions
         .into_iter()
         .filter(|record| {
-            if !record_history(
-                &mut pulls.history,
-                &record.id,
-                record.occurred_at,
-                observation.gap,
-            ) {
+            if !record_history(&mut pulls.history, &record.id, record.occurred_at, rebasing) {
                 return false;
             }
             let shared_merge = record.action == PrAction::Closed
@@ -243,43 +239,89 @@ fn match_inferred(
     requests: &mut BTreeMap<String, TrackedPr>,
     records: &[PrTransition],
 ) -> BTreeSet<String> {
+    let mut by_request = BTreeMap::<_, Vec<_>>::new();
+    for native in records {
+        by_request.entry(&native.pr_id).or_default().push(native);
+    }
     let mut matched = BTreeSet::new();
-    // Reserve exact matches first. For ambiguous repeats, the latest action is
-    // the best match for the state reported at the end of the interval.
-    for exact in [true, false] {
-        for native in records.iter().rev() {
-            if matched.contains(&native.id) {
-                continue;
-            }
-            let Some(tracked) = requests.get_mut(&native.pr_id) else {
-                continue;
-            };
-            let kind = action_kind(native.action);
-            let index = tracked.inferred.iter().position(|prior| {
-                if exact {
-                    prior.kind == kind
-                        && prior.revision.is_some()
-                        && prior.revision == native.observed.revision
-                } else {
-                    compatible(prior, native, kind)
-                }
-            });
-            if let Some(index) = index {
-                tracked.inferred.remove(index);
-                matched.insert(native.id.clone());
-            }
+    for (id, records) in by_request {
+        if let Some(tracked) = requests.get_mut(id) {
+            match_request_history(&mut tracked.inferred, &records, &mut matched);
         }
     }
     matched
 }
 
-fn compatible(prior: &InferredTransition, native: &PrTransition, kind: EventKind) -> bool {
+fn match_request_history(
+    inferred: &mut Vec<InferredTransition>,
+    records: &[&PrTransition],
+    matched: &mut BTreeSet<String>,
+) {
+    let mut exact = BTreeSet::new();
+    let mut assignments = vec![None; inferred.len()];
+    let mut lower_bounds = Vec::with_capacity(inferred.len());
+    for (index, prior) in inferred.iter().enumerate() {
+        let predecessor = index
+            .checked_sub(1)
+            .filter(|previous| inferred[*previous].through == prior.after);
+        lower_bounds.push(predecessor.map_or(prior.after, |previous| lower_bounds[previous]));
+        if let Some(revision) = &prior.revision
+            && let Some(record) = records.iter().position(|native| {
+                !exact.contains(&native.id)
+                    && action_kind(native.action) == prior.kind
+                    && native.observed.revision.as_ref() == Some(revision)
+            })
+        {
+            exact.insert(records[record].id.clone());
+            assignments[index] = Some(record);
+        }
+    }
+
+    // Work backwards so repeated actions are matched to the latest compatible
+    // snapshot while leaving earlier records available for its predecessors.
+    let mut through = records.len();
+    for (index, prior) in inferred.iter().enumerate().rev() {
+        if assignments[index].is_none() {
+            assignments[index] = records[..through].iter().rposition(|native| {
+                !exact.contains(&native.id)
+                    && native.occurred_at > lower_bounds[index]
+                    && native.occurred_at <= prior.through
+                    && compatible(prior, native)
+            });
+        }
+        if let Some(record) = assignments[index] {
+            through = through.min(record);
+        }
+    }
+
+    let mut index = 0;
+    let mut predecessor = None;
+    inferred.retain_mut(|prior| {
+        let next = assignments[index].map(|record| records[record]);
+        index += 1;
+        if let Some((through, occurred_at)) = predecessor
+            && through == prior.after
+        {
+            prior.after = prior.after.min(occurred_at);
+        }
+        if let Some(record) = next
+            && (exact.contains(&record.id) || record.occurred_at > prior.after)
+        {
+            predecessor = Some((prior.through, record.occurred_at));
+            matched.insert(record.id.clone());
+            false
+        } else {
+            predecessor = None;
+            true
+        }
+    });
+}
+
+fn compatible(prior: &InferredTransition, native: &PrTransition) -> bool {
     let head = &native.observed.pr.head;
-    prior.kind == kind
+    prior.kind == action_kind(native.action)
         && (prior.revision.is_none() || native.observed.revision.is_none())
-        && prior.after < native.occurred_at
-        && native.occurred_at <= prior.through
-        && compatible_heads(kind, &prior.head, head)
+        && compatible_heads(prior.kind, &prior.head, head)
 }
 
 fn compatible_heads(kind: EventKind, first: &Option<String>, second: &Option<String>) -> bool {
