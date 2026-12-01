@@ -112,6 +112,7 @@ pub struct PullState {
 pub struct TrackedPr {
     pub observed: ObservedPr,
     pub observed_at: OffsetDateTime,
+    pub changed_at: OffsetDateTime,
     pub seen_revisions: BTreeSet<String>,
     pub inferred: Vec<InferredTransition>,
 }

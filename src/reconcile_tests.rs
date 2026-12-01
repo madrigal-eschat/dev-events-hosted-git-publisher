@@ -499,3 +499,137 @@ fn late_native_repeats_match_the_final_compatible_action_in_the_snapshot_interva
     );
     assert_eq!(kinds(&late), [EventKind::Closed, EventKind::Opened]);
 }
+
+#[test]
+fn proven_push_gap_rebases_to_seen_history_or_clears_an_empty_anchor() {
+    let seed = poll(
+        &RepoState::default(),
+        10,
+        native(&[("available", 7), ("lost", 8)], false),
+        None,
+    );
+    for (available, expected) in [
+        (vec![("available", 7)], Some(("available", at(7)))),
+        (vec![], None),
+    ] {
+        let gap = poll(&seed.next_state, 20, native(&available, true), None);
+        let history = &gap.next_state.push_history;
+        assert_eq!(history.anchor.as_deref().zip(history.anchor_at), expected);
+        assert_eq!(history.seen, seed.next_state.push_history.seen);
+        assert_eq!(
+            gap.next_state.native_push_baseline,
+            seed.next_state.native_push_baseline
+        );
+        assert!(gap.events.is_empty());
+    }
+}
+
+#[test]
+fn proven_pull_gap_rebases_to_seen_history_or_clears_an_empty_anchor() {
+    let open = pr(PrState::Open, Some("a"), None);
+    let older = action("available", 7, PrAction::Opened, open.clone());
+    let newer = action("lost", 8, PrAction::Updated, open.clone());
+    let seed = poll(
+        &RepoState::default(),
+        10,
+        None,
+        pulls(Some(open), vec![older.clone(), newer]),
+    );
+    for (transitions, expected) in [(vec![older], Some(("available", at(7)))), (vec![], None)] {
+        let gap = poll(
+            &seed.next_state,
+            20,
+            None,
+            Some(PullObservation {
+                gap: true,
+                transitions,
+                ..PullObservation::default()
+            }),
+        );
+        let history = &gap.next_state.pulls.history;
+        assert_eq!(history.anchor.as_deref().zip(history.anchor_at), expected);
+        assert_eq!(history.seen, seed.next_state.pulls.history.seen);
+        assert_eq!(
+            gap.next_state.pulls.baseline,
+            seed.next_state.pulls.baseline
+        );
+        assert!(gap.events.is_empty());
+    }
+}
+
+#[test]
+fn delayed_native_close_reconciles_current_snapshot_once_and_allows_reopen() {
+    for revision in [None, Some("close")] {
+        let open = pr(PrState::Open, Some("a"), None);
+        let closed = pr(PrState::Closed, Some("a"), revision);
+        let seed = poll(
+            &RepoState::default(),
+            10,
+            None,
+            pulls(Some(open.clone()), vec![]),
+        );
+        let interim = poll(
+            &seed.next_state,
+            20,
+            None,
+            pulls(Some(open.clone()), vec![]),
+        );
+        let late = poll(
+            &interim.next_state,
+            30,
+            None,
+            pulls(
+                Some(closed.clone()),
+                vec![action("late-close", 15, PrAction::Closed, closed.clone())],
+            ),
+        );
+        assert_eq!(kinds(&late), [EventKind::Closed]);
+        assert_eq!(
+            late.next_state.pulls.requests["42"].observed.pr.state,
+            PrState::Closed
+        );
+        let repeated = poll(&late.next_state, 40, None, pulls(Some(closed), vec![]));
+        assert!(repeated.events.is_empty());
+        let reopened = poll(&repeated.next_state, 50, None, pulls(Some(open), vec![]));
+        assert_eq!(kinds(&reopened), [EventKind::Opened]);
+    }
+}
+
+#[test]
+fn delayed_history_uses_last_state_change_for_snapshot_match() {
+    let open = pr(PrState::Open, Some("a"), None);
+    let closed = pr(PrState::Closed, Some("a"), None);
+    let seed = poll(
+        &RepoState::default(),
+        10,
+        None,
+        pulls(Some(open.clone()), vec![]),
+    );
+    let interim = poll(
+        &seed.next_state,
+        20,
+        None,
+        pulls(Some(open.clone()), vec![]),
+    );
+    let inferred = poll(
+        &interim.next_state,
+        30,
+        None,
+        pulls(Some(closed.clone()), vec![]),
+    );
+    assert_eq!(kinds(&inferred), [EventKind::Closed]);
+    let late = poll(
+        &inferred.next_state,
+        40,
+        None,
+        pulls(
+            Some(closed.clone()),
+            vec![
+                action("late-close", 15, PrAction::Closed, closed.clone()),
+                action("real-reopen", 34, PrAction::Reopened, open),
+                action("real-close", 36, PrAction::Closed, closed),
+            ],
+        ),
+    );
+    assert_eq!(kinds(&late), [EventKind::Opened, EventKind::Closed]);
+}

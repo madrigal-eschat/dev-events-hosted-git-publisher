@@ -26,14 +26,19 @@ fn record_history(
     history: &mut History,
     id: &str,
     occurred_at: OffsetDateTime,
-    seeding: bool,
+    rebasing: bool,
 ) -> bool {
     let unseen = history.seen.insert(id.to_owned());
-    if (seeding || unseen) && history.anchor_at.is_none_or(|at| occurred_at >= at) {
+    if (rebasing || unseen) && history.anchor_at.is_none_or(|at| occurred_at >= at) {
         history.anchor = Some(id.to_owned());
         history.anchor_at = Some(occurred_at);
     }
     unseen
+}
+
+fn clear_anchor(history: &mut History) {
+    history.anchor = None;
+    history.anchor_at = None;
 }
 
 fn reconcile_pushes(proposal: &mut Proposal, observation: PushObservation, now: OffsetDateTime) {
@@ -41,10 +46,12 @@ fn reconcile_pushes(proposal: &mut Proposal, observation: PushObservation, now: 
     let count = match observation {
         PushObservation::Native(mut native) => {
             let continuing = state.push == Some(PushState::Native);
+            let rebasing = !continuing || native.gap;
+            if rebasing {
+                clear_anchor(&mut state.push_history);
+            }
             if !continuing {
                 state.native_push_baseline = Some(now);
-                state.push_history.anchor = None;
-                state.push_history.anchor_at = None;
             } else if native.gap {
                 proposal.gaps.push(HistoryGap::Push);
             }
@@ -55,7 +62,7 @@ fn reconcile_pushes(proposal: &mut Proposal, observation: PushObservation, now: 
                     &mut state.push_history,
                     &record.id,
                     record.occurred_at,
-                    !continuing,
+                    rebasing,
                 );
                 if continuing
                     && unseen
@@ -100,8 +107,11 @@ fn reconcile_pulls(proposal: &mut Proposal, mut observation: PullObservation, no
     let pulls = &mut proposal.next_state.pulls;
     let seed = pulls.baseline.is_none();
     let baseline = *pulls.baseline.get_or_insert(now);
-    if observation.gap && !seed {
-        proposal.gaps.push(HistoryGap::Pull);
+    if observation.gap {
+        clear_anchor(&mut pulls.history);
+        if !seed {
+            proposal.gaps.push(HistoryGap::Pull);
+        }
     }
 
     observation
@@ -121,7 +131,12 @@ fn reconcile_pulls(proposal: &mut Proposal, mut observation: PullObservation, no
         .transitions
         .into_iter()
         .filter(|record| {
-            if !record_history(&mut pulls.history, &record.id, record.occurred_at, false) {
+            if !record_history(
+                &mut pulls.history,
+                &record.id,
+                record.occurred_at,
+                observation.gap,
+            ) {
                 return false;
             }
             let shared_merge = record.action == PrAction::Closed
@@ -133,20 +148,56 @@ fn reconcile_pulls(proposal: &mut Proposal, mut observation: PullObservation, no
         .collect();
 
     let already_emitted = match_inferred(&mut pulls.requests, &unseen);
-    for record in unseen {
+    let mut latest = BTreeMap::new();
+    for record in &unseen {
         if already_emitted.contains(&record.id) {
             if let Some(tracked) = pulls.requests.get_mut(&record.pr_id) {
-                tracked.seen_revisions.extend(record.observed.revision);
+                tracked
+                    .seen_revisions
+                    .extend(record.observed.revision.iter().cloned());
             }
+            latest.remove(&record.pr_id);
+        } else if apply_transition(&mut pulls.requests, record) && !seed {
+            latest.insert(&record.pr_id, record);
+            proposal.events.push(EventDraft {
+                kind: action_kind(record.action),
+                fields: record.observed.pr.fields.clone(),
+            });
         } else {
-            apply_transition(&mut pulls.requests, &mut proposal.events, record, seed);
+            latest.remove(&record.pr_id);
         }
     }
 
-    for (id, snapshot) in observation.snapshot {
+    for (id, mut snapshot) in observation.snapshot {
+        if let Some(native) = latest.get(&id)
+            && let Some(tracked) = pulls.requests.get_mut(&id)
+            && compare_prs(&tracked.observed, &snapshot) == Some(action_kind(native.action))
+            && confirms_snapshot(native, &snapshot)
+        {
+            snapshot.revision = snapshot
+                .revision
+                .or_else(|| native.observed.revision.clone());
+            let changed_at = tracked.changed_at.max(native.occurred_at);
+            tracked.observe(snapshot, now);
+            tracked.changed_at = changed_at;
+            continue;
+        }
         let kind = snapshot_event(&mut pulls.requests, id, snapshot, baseline, now, seed);
         proposal.events.extend(kind);
     }
+}
+
+fn confirms_snapshot(native: &PrTransition, snapshot: &ObservedPr) -> bool {
+    let evidence = &native.observed;
+    evidence.pr.state == snapshot.pr.state
+        && (evidence.revision.is_none()
+            || snapshot.revision.is_none()
+            || evidence.revision == snapshot.revision)
+        && compatible_heads(
+            action_kind(native.action),
+            &evidence.pr.head,
+            &snapshot.pr.head,
+        )
 }
 
 fn action_kind(action: PrAction) -> EventKind {
@@ -158,13 +209,7 @@ fn action_kind(action: PrAction) -> EventKind {
     }
 }
 
-fn apply_transition(
-    requests: &mut BTreeMap<String, TrackedPr>,
-    events: &mut Vec<EventDraft>,
-    record: PrTransition,
-    seed: bool,
-) {
-    let kind = action_kind(record.action);
+fn apply_transition(requests: &mut BTreeMap<String, TrackedPr>, record: &PrTransition) -> bool {
     if let Some(tracked) = requests.get_mut(&record.pr_id) {
         if record
             .observed
@@ -172,33 +217,26 @@ fn apply_transition(
             .as_ref()
             .is_some_and(|revision| tracked.seen_revisions.contains(revision))
         {
-            return;
+            return false;
         }
 
-        let fields = record.observed.pr.fields.clone();
         if record.occurred_at >= tracked.observed_at {
             if tracked.observed.pr.state == PrState::Merged {
-                return;
+                return false;
             }
-            tracked.observe(record.observed, record.occurred_at);
+            tracked.observe(record.observed.clone(), record.occurred_at);
         } else {
-            tracked.seen_revisions.extend(record.observed.revision);
-        }
-        if !seed {
-            events.push(EventDraft { kind, fields });
+            tracked
+                .seen_revisions
+                .extend(record.observed.revision.iter().cloned());
         }
     } else {
-        if !seed {
-            events.push(EventDraft {
-                kind,
-                fields: record.observed.pr.fields.clone(),
-            });
-        }
         requests.insert(
-            record.pr_id,
-            TrackedPr::new(record.observed, record.occurred_at),
+            record.pr_id.clone(),
+            TrackedPr::new(record.observed.clone(), record.occurred_at),
         );
     }
+    true
 }
 
 fn match_inferred(
@@ -241,10 +279,14 @@ fn compatible(prior: &InferredTransition, native: &PrTransition, kind: EventKind
         && (prior.revision.is_none() || native.observed.revision.is_none())
         && prior.after < native.occurred_at
         && native.occurred_at <= prior.through
-        && match kind {
-            EventKind::Updated => prior.head == *head && head.is_some(),
-            _ => prior.head.is_none() || head.is_none() || prior.head == *head,
-        }
+        && compatible_heads(kind, &prior.head, head)
+}
+
+fn compatible_heads(kind: EventKind, first: &Option<String>, second: &Option<String>) -> bool {
+    match kind {
+        EventKind::Updated => first == second && second.is_some(),
+        _ => first.is_none() || second.is_none() || first == second,
+    }
 }
 
 fn snapshot_event(
@@ -261,7 +303,7 @@ fn snapshot_event(
             return None;
         }
         let kind = compare_prs(&tracked.observed, &snapshot);
-        tracked.infer(kind, &snapshot, tracked.observed_at, now, seed);
+        tracked.infer(kind, &snapshot, tracked.changed_at, now, seed);
         tracked.observe(snapshot, now);
         kind
     } else {
@@ -298,6 +340,7 @@ impl TrackedPr {
         Self {
             observed,
             observed_at,
+            changed_at: observed_at,
             seen_revisions,
             inferred: Vec::new(),
         }
@@ -328,6 +371,9 @@ impl TrackedPr {
         }
         self.seen_revisions
             .extend(observed.revision.iter().cloned());
+        if compare_prs(&self.observed, &observed).is_some() {
+            self.changed_at = now;
+        }
         self.observed = observed;
         self.observed_at = now;
     }
