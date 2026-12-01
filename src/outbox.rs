@@ -84,7 +84,9 @@ impl Session {
         let max_incoming_packet = options.max_packet_size();
         options
             .set_clean_session(true)
-            .set_inflight(1)
+            // rumqttc also uses this setting as the packet ID range.
+            // The publish loop waits for each ACK before queueing another row.
+            .set_inflight(u16::MAX)
             .set_max_packet_size(max_incoming_packet, MAX_OUTGOING_PACKET);
         if let Some(credentials) = &config.credentials {
             options.set_credentials(credentials.username.expose(), credentials.password.expose());
