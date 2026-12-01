@@ -95,10 +95,7 @@ impl Github {
             Ok(pages) => Ok(PushObservation::Native(native_pushes(pages, history))),
             Err(error) if !read_page && activity_unavailable(&error, continuing) => {
                 // Complete reads verify that the repository contents are accessible.
-                let (branches, tags) = tokio::join!(
-                    self.refs(repo, "branches", "heads"),
-                    self.refs(repo, "tags", "tags"),
-                );
+                let (branches, tags) = tokio::join!(self.branches(repo), self.tags(repo),);
                 let mut refs = branches?;
                 refs.extend(tags?);
                 Ok(PushObservation::Refs(refs))
@@ -107,32 +104,37 @@ impl Github {
         }
     }
 
-    async fn refs(
-        &self,
-        repo: &Repo,
-        route: &str,
-        namespace: &str,
-    ) -> Result<BTreeMap<String, String>, Error> {
-        let mut endpoint = self.repo_endpoint(repo.path(), &[route])?;
+    async fn branches(&self, repo: &Repo) -> Result<BTreeMap<String, String>, Error> {
+        let mut endpoint = self.repo_endpoint(repo.path(), &["branches"])?;
         endpoint.query_pairs_mut().append_pair("per_page", "100");
         let pages = self
             .http
-            .pages::<Ref>(endpoint, Pagination::Link, |_| false)
+            .pages::<Branch>(endpoint, Pagination::Link, |_| false)
             .await?;
-        let mut refs = BTreeMap::new();
-        for item in pages.items {
-            if item.name.is_empty() || item.commit.sha.is_empty() {
-                return Err(Error::permanent("malformed GitHub ref"));
-            }
-            let name = format!("refs/{namespace}/{}", item.name);
-            if refs
-                .insert(name, item.commit.sha.clone())
-                .is_some_and(|old| old != item.commit.sha)
-            {
-                return Err(Error::permanent("GitHub ref changed during pagination"));
-            }
-        }
-        Ok(refs)
+        ref_snapshot(
+            pages
+                .items
+                .into_iter()
+                .map(|branch| (format!("refs/heads/{}", branch.name), branch.commit.sha)),
+        )
+    }
+
+    async fn tags(&self, repo: &Repo) -> Result<BTreeMap<String, String>, Error> {
+        let mut endpoint = self.repo_endpoint(repo.path(), &["git", "matching-refs", "tags"])?;
+        endpoint.query_pairs_mut().append_pair("per_page", "100");
+        let pages = self
+            .http
+            .pages::<TagRef>(endpoint, Pagination::Link, |_| false)
+            .await?;
+        // The matching endpoint accepts a prefix. Keep only the tag namespace
+        // and use the pointed-to object before annotated tags are dereferenced.
+        ref_snapshot(
+            pages
+                .items
+                .into_iter()
+                .filter(|tag| tag.name.starts_with("refs/tags/"))
+                .map(|tag| (tag.name, tag.object.sha)),
+        )
     }
 
     async fn pulls(&self, repo: &Repo, prior: &RepoState) -> Result<PullObservation, Error> {
@@ -385,14 +387,39 @@ fn native_pushes(pages: Pages<Activity>, history: &History) -> NativePushes {
 }
 
 #[derive(Deserialize)]
-struct Ref {
+struct Branch {
     name: String,
-    commit: Commit,
+    commit: GitObject,
 }
 
 #[derive(Deserialize)]
-struct Commit {
+struct TagRef {
+    #[serde(rename = "ref")]
+    name: String,
+    object: GitObject,
+}
+
+#[derive(Deserialize)]
+struct GitObject {
     sha: String,
+}
+
+fn ref_snapshot(
+    entries: impl IntoIterator<Item = (String, String)>,
+) -> Result<BTreeMap<String, String>, Error> {
+    let mut refs = BTreeMap::new();
+    for (name, sha) in entries {
+        if name.ends_with('/') || sha.is_empty() {
+            return Err(Error::permanent("malformed GitHub ref"));
+        }
+        if refs
+            .insert(name, sha.clone())
+            .is_some_and(|previous| previous != sha)
+        {
+            return Err(Error::permanent("GitHub ref changed during pagination"));
+        }
+    }
+    Ok(refs)
 }
 
 #[derive(Deserialize)]
@@ -617,6 +644,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fallback_observes_annotated_tag_object_changes() {
+        use crate::{domain::EventKind, reconcile::reconcile};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+        let server = MockServer::start().await;
+        Mock::given(path("/repos/owner/project/activity"))
+            .respond_with(ResponseTemplate::new(405))
+            .mount(&server)
+            .await;
+        Mock::given(path("/repos/owner/project/branches"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"name": "main", "commit": {"sha": "same-commit"}}
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(path("/repos/owner/project/tags"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"name": "v1", "commit": {"sha": "same-commit"}}
+            ])))
+            .mount(&server)
+            .await;
+        let moved = Arc::new(AtomicBool::new(false));
+        let fixture_flag = moved.clone();
+        Mock::given(path("/repos/owner/project/git/matching-refs/tags"))
+            .respond_with(move |_: &wiremock::Request| {
+                let object = if fixture_flag.load(Ordering::SeqCst) { "tag-object-2" } else { "tag-object-1" };
+                ResponseTemplate::new(200).set_body_json(json!([
+                    {"ref": "refs/tags/v1", "object": {"type": "tag", "sha": object}},
+                    {"ref": "refs/tags-similar/unrelated", "object": {"type": "commit", "sha": "ignore"}}
+                ]))
+            }).mount(&server).await;
+        let github = Github {
+            instance: "test".into(),
+            http: Http::new(
+                Url::parse(&server.uri()).unwrap(),
+                HeaderMap::new(),
+                Duration::from_secs(2),
+            )
+            .unwrap(),
+        };
+        let repo = Repo::new(
+            RepoKey {
+                provider: Provider::Github,
+                instance: "test".into(),
+                id: "42".into(),
+            },
+            Url::parse("https://github.example/owner/project").unwrap(),
+            "owner/project".into(),
+        )
+        .unwrap();
+        let prior = RepoState::default();
+        let first = github.pushes(&repo, &prior).await.unwrap();
+        let PushObservation::Refs(refs) = &first else {
+            panic!("expected a ref snapshot")
+        };
+        assert_eq!(
+            refs,
+            &BTreeMap::from([
+                ("refs/heads/main".into(), "same-commit".into()),
+                ("refs/tags/v1".into(), "tag-object-1".into())
+            ])
+        );
+        let observation = |pushes| crate::domain::RepoObservation {
+            observed_at: OffsetDateTime::now_utc(),
+            pushes: Some(pushes),
+            pulls: None,
+        };
+        let baseline = reconcile(&prior, observation(first));
+        assert!(baseline.events.is_empty());
+        moved.store(true, Ordering::SeqCst);
+        let second = github.pushes(&repo, &baseline.next_state).await.unwrap();
+        let proposal = reconcile(&baseline.next_state, observation(second));
+        assert_eq!(proposal.events.len(), 1);
+        assert_eq!(proposal.events[0].kind, EventKind::Pushed);
+    }
+
+    #[tokio::test]
     async fn missing_continuation_does_not_switch_to_ref_snapshots() {
         use wiremock::{
             Mock, MockServer, ResponseTemplate,
@@ -635,7 +743,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(404))
             .mount(&server)
             .await;
-        for suffix in ["branches", "tags"] {
+        for suffix in ["branches", "git/matching-refs/tags"] {
             Mock::given(path(format!("/repos/owner/project/{suffix}")))
                 .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
                 .mount(&server)

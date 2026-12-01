@@ -136,8 +136,8 @@ pub async fn start(config: Config, shutdown: CancellationToken) -> Result<Runnin
     }
     let stop = shutdown.clone();
     let supervisor = tokio::spawn(async move {
-        // Let in-progress polls finish before stopping the publisher. Any rows
-        // awaiting an MQTT acknowledgement are available on the next startup.
+        // Let complete observations finish committing before stopping the
+        // publisher. Unacknowledged rows remain queued for the next startup.
         let publisher_shutdown = CancellationToken::new();
         let mut publisher =
             tokio::spawn(outbox::run(store, config.mqtt, publisher_shutdown.clone()));
@@ -238,7 +238,11 @@ impl Poll {
         // A refresh also satisfies a wake queued while waiting for the permit
         // or a server's retry deadline.
         let _ = self.wake.try_recv();
-        let refresh = self.adapter.refresh(&self.repo, &prior.state).await;
+        let refresh = tokio::select! {
+            biased;
+            _ = self.shutdown.cancelled() => return None,
+            refresh = self.adapter.refresh(&self.repo, &prior.state) => refresh,
+        };
         drop(permit);
         let mut retry_after = None;
         for (stream, error) in [
@@ -315,4 +319,72 @@ enum CommitError {
     RepositoryUrl(#[from] InvalidRepositoryUrl),
     #[error("could not encode CloudEvent")]
     Encode(#[from] serde_json::Error),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::RepoState;
+
+    struct BlockedAdapter(tokio::sync::Notify);
+
+    #[async_trait::async_trait]
+    impl Adapter for BlockedAdapter {
+        async fn resolve(&self, _: &str) -> Result<Repo, http::Error> {
+            unreachable!("poll task already has a resolved repository")
+        }
+
+        async fn refresh(&self, _: &Repo, _: &RepoState) -> Refresh {
+            self.0.notify_one();
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_blocked_network_refresh_without_committing() {
+        use tokio::time::timeout;
+
+        let config = Config::parse(include_str!("../config.example.toml"), |_| None).unwrap();
+        let repository = config.providers[0].repositories[0].clone();
+        let key = RepoKey {
+            provider: Provider::Github,
+            instance: "test".into(),
+            id: "42".into(),
+        };
+        let repo = Repo::new(
+            key.clone(),
+            url::Url::parse("https://github.example/test/project").unwrap(),
+            "test/project".into(),
+        )
+        .unwrap();
+        let store = Store::open(":memory:").await.unwrap();
+        let adapter = Arc::new(BlockedAdapter(tokio::sync::Notify::new()));
+        let shutdown = CancellationToken::new();
+        let (_sender, wake) = mpsc::channel(1);
+        let task = tokio::spawn(
+            Poll {
+                repo,
+                repository,
+                adapter: adapter.clone(),
+                interval: Duration::from_secs(300),
+                topic: config.mqtt.topic,
+                store: store.clone(),
+                permits: Arc::new(Semaphore::new(1)),
+                shutdown: shutdown.clone(),
+                wake,
+            }
+            .run(),
+        );
+
+        timeout(Duration::from_secs(1), adapter.0.notified())
+            .await
+            .expect("the network refresh should have started");
+        shutdown.cancel();
+        timeout(Duration::from_secs(1), task)
+            .await
+            .expect("shutdown should cancel the blocked refresh")
+            .unwrap();
+        assert_eq!(store.load(&key).await.unwrap(), StoredRepo::default());
+        assert!(store.first_pending().await.unwrap().is_none());
+    }
 }
