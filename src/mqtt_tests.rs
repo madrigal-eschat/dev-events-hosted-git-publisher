@@ -105,7 +105,11 @@ async fn queued_event(path: &std::path::Path) -> (Store, NewOutboxRow, TcpListen
     let row = NewOutboxRow {
         event_id: "first".into(),
         topic: "persisted".into(),
-        payload: b"{ \"id\": \"first\" }\n".to_vec(),
+        payload: format!(
+            r#"{{ "id": "first", "data": "{}" }}"#,
+            "x".repeat(12 * 1024)
+        )
+        .into_bytes(),
     };
     store
         .commit(
@@ -142,7 +146,15 @@ async fn read_publish(listener: &TcpListener, row: &NewOutboxRow) -> (TcpStream,
     stream.write_all(&[0x20, 2, 0, 0]).await.unwrap(); // successful CONNACK
 
     assert_eq!(stream.read_u8().await.unwrap(), 0x32); // PUBLISH, QoS 1, no retain
-    let mut publish = vec![0; usize::from(stream.read_u8().await.unwrap())];
+    let mut remaining = 0;
+    for shift in (0..28).step_by(7) {
+        let byte = stream.read_u8().await.unwrap();
+        remaining |= usize::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            break;
+        }
+    }
+    let mut publish = vec![0; remaining];
     stream.read_exact(&mut publish).await.unwrap();
     let topic_end = 2 + usize::from(u16::from_be_bytes([publish[0], publish[1]]));
     assert_eq!(&publish[2..topic_end], row.topic.as_bytes());

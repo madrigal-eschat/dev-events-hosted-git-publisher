@@ -16,6 +16,8 @@ const FIRST_RETRY: Duration = Duration::from_secs(1);
 const MAX_RETRY: Duration = Duration::from_secs(60);
 const IDLE_POLL: Duration = Duration::from_secs(5);
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(30);
+// MQTT 3.1.1 allows a 268,435,455-byte Remaining Length plus five header bytes.
+const MAX_OUTGOING_PACKET: usize = 268_435_460;
 
 /// Run one publisher per database. Unacknowledged rows stay queued on shutdown.
 pub async fn run(store: Store, config: MqttConfig, shutdown: CancellationToken) {
@@ -79,7 +81,11 @@ struct Session {
 impl Session {
     fn new(config: &MqttConfig) -> Self {
         let mut options = MqttOptions::new(&config.client_id, &config.host, config.port);
-        options.set_clean_session(true).set_inflight(1);
+        let max_incoming_packet = options.max_packet_size();
+        options
+            .set_clean_session(true)
+            .set_inflight(1)
+            .set_max_packet_size(max_incoming_packet, MAX_OUTGOING_PACKET);
         if let Some(credentials) = &config.credentials {
             options.set_credentials(credentials.username.expose(), credentials.password.expose());
         }
