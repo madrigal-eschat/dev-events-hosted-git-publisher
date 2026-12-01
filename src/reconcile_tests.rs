@@ -704,3 +704,30 @@ fn previously_seen_records_restore_anchors_after_an_empty_gap() {
         Some("action")
     );
 }
+
+#[test]
+fn delayed_native_chain_matches_equal_timestamps_in_provider_order() {
+    let a = pr(PrState::Open, Some("a"), None);
+    let b = pr(PrState::Open, Some("b"), None);
+    let seed = poll(
+        &RepoState::default(),
+        10,
+        None,
+        pulls(Some(a.clone()), vec![]),
+    );
+    let first = poll(&seed.next_state, 20, None, pulls(Some(b.clone()), vec![]));
+    let second = poll(&first.next_state, 30, None, pulls(Some(a.clone()), vec![]));
+    let delayed = poll(
+        &second.next_state,
+        40,
+        None,
+        pulls(
+            Some(a.clone()),
+            vec![
+                action("z-to-b", 15, PrAction::Updated, b),
+                action("a-back-to-a", 15, PrAction::Updated, a),
+            ],
+        ),
+    );
+    assert!(delayed.events.is_empty());
+}

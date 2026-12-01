@@ -299,13 +299,19 @@ fn match_request_history(
     inferred.retain_mut(|prior| {
         let next = assignments[index].map(|record| records[record]);
         index += 1;
-        if let Some((through, occurred_at)) = predecessor
+        let inclusive = if let Some((through, occurred_at)) = predecessor
             && through == prior.after
+            && occurred_at <= prior.after
         {
-            prior.after = prior.after.min(occurred_at);
-        }
+            prior.after = occurred_at;
+            true
+        } else {
+            false
+        };
         if let Some(record) = next
-            && (exact.contains(&record.id) || record.occurred_at > prior.after)
+            && (exact.contains(&record.id)
+                || record.occurred_at > prior.after
+                || (inclusive && record.occurred_at == prior.after))
         {
             predecessor = Some((prior.through, record.occurred_at));
             matched.insert(record.id.clone());
