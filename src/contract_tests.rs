@@ -106,15 +106,18 @@ fn encodes_subject_and_push_payload() {
     };
     let id = Uuid::nil();
     let event = |repo: &RepositoryConfig| {
-        serde_json::to_value(CloudEvent::new(
-            id,
-            OffsetDateTime::UNIX_EPOCH,
-            Provider::Github,
-            &url,
-            repo,
-            EventKind::Pushed,
-            &fields,
-        ))
+        serde_json::to_value(
+            CloudEvent::new(
+                id,
+                OffsetDateTime::UNIX_EPOCH,
+                Provider::Github,
+                &url,
+                repo,
+                EventKind::Pushed,
+                &fields,
+            )
+            .unwrap(),
+        )
         .unwrap()
     };
     assert_eq!(
@@ -155,15 +158,18 @@ fn redacts_each_optional_field_and_emits_all_pr_types() {
         target_branch: Some("main".into()),
     };
     let encode = |repo: &RepositoryConfig, kind, fields: &PrFields| {
-        serde_json::to_value(CloudEvent::new(
-            Uuid::nil(),
-            OffsetDateTime::UNIX_EPOCH,
-            Provider::Gitlab,
-            &url,
-            repo,
-            kind,
-            fields,
-        ))
+        serde_json::to_value(
+            CloudEvent::new(
+                Uuid::nil(),
+                OffsetDateTime::UNIX_EPOCH,
+                Provider::Gitlab,
+                &url,
+                repo,
+                kind,
+                fields,
+            )
+            .unwrap(),
+        )
         .unwrap()
     };
     for (kind, suffix) in [
@@ -195,4 +201,24 @@ fn redacts_each_optional_field_and_emits_all_pr_types() {
         encode(&repo, EventKind::Opened, &PrFields::default())["data"],
         json!({})
     );
+}
+
+#[test]
+fn rejects_non_web_repository_urls() {
+    let config = Config::parse(EXAMPLE, |_| None).unwrap();
+    let repo = &config.providers[0].repositories[0];
+    for invalid in ["file:///project", "ftp://git.example/project"] {
+        let url = Url::parse(invalid).unwrap();
+        let fields = PrFields::default();
+        let event = CloudEvent::new(
+            Uuid::nil(),
+            OffsetDateTime::UNIX_EPOCH,
+            Provider::Github,
+            &url,
+            repo,
+            EventKind::Pushed,
+            &fields,
+        );
+        assert!(matches!(event, Err(crate::events::InvalidRepositoryUrl)));
+    }
 }

@@ -1,4 +1,5 @@
 use serde::Serialize;
+use thiserror::Error;
 use time::{OffsetDateTime, UtcOffset};
 use url::Url;
 use uuid::Uuid;
@@ -23,6 +24,10 @@ pub struct CloudEvent<'a> {
     data: PrData<'a>,
 }
 
+#[derive(Debug, Error)]
+#[error("repository web URL must be an HTTP(S) URL with a host")]
+pub struct InvalidRepositoryUrl;
+
 impl<'a> CloudEvent<'a> {
     pub fn new(
         id: Uuid,
@@ -32,11 +37,12 @@ impl<'a> CloudEvent<'a> {
         repo: &'a RepositoryConfig,
         kind: EventKind,
         fields: &'a PrFields,
-    ) -> Self {
-        let source = match web_url.host_str() {
-            Some(host) => format!("service/{}/{host}", provider.as_str()),
-            None => format!("service/{}", provider.as_str()),
-        };
+    ) -> Result<Self, InvalidRepositoryUrl> {
+        let host = web_url
+            .host_str()
+            .filter(|_| matches!(web_url.scheme(), "http" | "https"))
+            .ok_or(InvalidRepositoryUrl)?;
+        let source = format!("service/{}/{host}", provider.as_str());
         let subject =
             (!repo.omit_subject).then(|| repo.subject.as_ref().unwrap_or(web_url).as_str());
         let data = if kind == EventKind::Pushed {
@@ -56,7 +62,7 @@ impl<'a> CloudEvent<'a> {
                 target_branch: enabled(PrField::TargetBranch, &fields.target_branch),
             }
         };
-        Self {
+        Ok(Self {
             specversion: "1.0",
             id,
             event_type: kind.event_type(),
@@ -65,7 +71,7 @@ impl<'a> CloudEvent<'a> {
             subject,
             time: time.to_offset(UtcOffset::UTC),
             data,
-        }
+        })
     }
 }
 
