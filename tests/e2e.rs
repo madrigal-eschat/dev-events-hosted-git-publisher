@@ -1,0 +1,215 @@
+#![cfg(unix)]
+
+mod support;
+
+use std::{
+    collections::BTreeSet,
+    process::Command,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use serde_json::{Value, json};
+use tempfile::tempdir;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use wiremock::{
+    Mock, MockServer, Request, ResponseTemplate,
+    matchers::{header, method, path, query_param},
+};
+
+use support::{Process, Subscriber, mqtt_broker, validate_contract, wait_for_baseline};
+
+const REPO: &str = "https://github.example/upstream/project";
+const TOPIC: &str = "devevents/github-e2e";
+const OLD: &str = "2020-01-01T00:00:00Z";
+
+#[tokio::test]
+async fn github_polling() {
+    let directory = tempdir().unwrap();
+    let (_broker, port) = mqtt_broker(&directory).await;
+    let mut subscriber = Subscriber::connect(port, TOPIC).await;
+    let server = MockServer::start().await;
+    let stage = Arc::new(AtomicUsize::new(0));
+    github_fixture(&server, stage.clone()).await;
+
+    let database = directory.path().join("publisher.sqlite");
+    let config = directory.path().join("publisher.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+database = {database:?}
+max_concurrent_refreshes = 1
+[mqtt]
+host = "127.0.0.1"
+port = {port}
+topic = "{TOPIC}"
+client_id = "github-e2e"
+[http]
+enabled = false
+bind = "127.0.0.1:1"
+[[providers]]
+key = "test"
+kind = "github"
+api_base = "{}/"
+poll_interval_seconds = 1
+token_env = "GITHUB_E2E_TOKEN"
+[[providers.repositories]]
+path = "alias/project"
+"#,
+            server.uri()
+        ),
+    )
+    .unwrap();
+    let mut publisher = Process::spawn(
+        Command::new(env!("CARGO_BIN_EXE_dev-events-hosted-git-publisher"))
+            .arg("--config")
+            .arg(config)
+            .env("GITHUB_E2E_TOKEN", "example-token"),
+    );
+
+    wait_for_baseline(&database).await;
+    subscriber.expect_quiet(Duration::from_millis(1200)).await;
+
+    stage.store(1, Ordering::SeqCst);
+    let opened = subscriber.receive().await;
+    assert_eq!(opened["type"], "devevents.vcs.pullrequest.opened");
+    assert_eq!(
+        opened["data"],
+        json!({
+            "source_repo": "https://github.example/contributor/project",
+            "source_branch": "feature",
+            "target_repo": REPO,
+            "target_branch": "main",
+        })
+    );
+
+    stage.store(2, Ordering::SeqCst);
+    let mut events = vec![opened];
+    for _ in 0..4 {
+        events.push(subscriber.receive().await);
+    }
+    let types: BTreeSet<_> = events
+        .iter()
+        .map(|event| event["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        types,
+        [
+            "devevents.vcs.pushed",
+            "devevents.vcs.pullrequest.opened",
+            "devevents.vcs.pullrequest.updated",
+            "devevents.vcs.pullrequest.merged",
+            "devevents.vcs.pullrequest.closed",
+        ]
+        .into()
+    );
+    let mut ids = BTreeSet::new();
+    for event in &events {
+        assert_eq!(event["source"], "service/github/github.example");
+        assert_eq!(event["subject"], REPO);
+        assert!(ids.insert(event["id"].as_str().unwrap()));
+    }
+    validate_contract(&events);
+    subscriber.expect_quiet(Duration::from_millis(1300)).await;
+    publisher.terminate().await;
+}
+
+async fn github_fixture(server: &MockServer, stage: Arc<AtomicUsize>) {
+    Mock::given(method("GET"))
+        .and(path("/repos/alias/project"))
+        .and(header("authorization", "Bearer example-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 42, "full_name": "upstream/project", "html_url": REPO
+        })))
+        .expect(1)
+        .mount(server)
+        .await;
+
+    let activity_stage = stage.clone();
+    Mock::given(method("GET"))
+        .and(path("/repos/upstream/project/activity"))
+        .and(query_param("direction", "desc"))
+        .and(query_param("per_page", "100"))
+        .respond_with(move |_: &Request| {
+            let older = json!({"id": 80, "push_type": "normal", "pushed_at": OLD});
+            if activity_stage.load(Ordering::SeqCst) == 2 {
+                ResponseTemplate::new(200).set_body_json(json!([
+                    {"id": 81, "push_type": "force_push", "pushed_at": now()},
+                    older
+                ]))
+            } else {
+                ResponseTemplate::new(200).set_body_json(json!([older]))
+            }
+        })
+        .mount(server)
+        .await;
+
+    let pull_stage = stage.clone();
+    Mock::given(method("GET"))
+        .and(path("/repos/upstream/project/pulls"))
+        .and(query_param("state", "all"))
+        .respond_with(move |_: &Request| {
+            let stage = pull_stage.load(Ordering::SeqCst);
+            let mut pulls = vec![
+                pull(1, "open", if stage == 2 { "b" } else { "a" }),
+                pull(3, if stage == 2 { "closed" } else { "open" }, "a"),
+            ];
+            if stage > 0 {
+                pulls.push(pull(2, if stage == 2 { "closed" } else { "open" }, "a"));
+            }
+            ResponseTemplate::new(200).set_body_json(pulls)
+        })
+        .mount(server)
+        .await;
+
+    for (number, action) in [(1, None), (2, Some("merged")), (3, Some("closed"))] {
+        let timeline_stage = stage.clone();
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/repos/upstream/project/issues/{number}/timeline"
+            )))
+            .respond_with(move |_: &Request| {
+                let mut events = Vec::new();
+                if timeline_stage.load(Ordering::SeqCst) == 2
+                    && let Some(action) = action
+                {
+                    let at = now();
+                    events.push(json!({"id": number * 100, "event": action, "created_at": at}));
+                    if action == "merged" {
+                        events.push(
+                            json!({"id": number * 100 + 1, "event": "closed", "created_at": at}),
+                        );
+                    }
+                }
+                ResponseTemplate::new(200).set_body_json(events)
+            })
+            .mount(server)
+            .await;
+    }
+    for number in [2, 3] {
+        let mut detail = pull(number, "closed", "a");
+        detail["merged"] = json!(number == 2);
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/upstream/project/pulls/{number}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(detail))
+            .mount(server)
+            .await;
+    }
+}
+
+fn pull(number: u64, state: &str, head: &str) -> Value {
+    json!({
+        "number": number,
+        "state": state,
+        "head": {"sha": head, "ref": "feature", "repo": {"html_url": "https://github.example/contributor/project"}},
+        "base": {"ref": "main", "repo": {"html_url": REPO}}
+    })
+}
+
+fn now() -> String {
+    OffsetDateTime::now_utc().format(&Rfc3339).unwrap()
+}

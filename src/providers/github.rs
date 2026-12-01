@@ -1,0 +1,610 @@
+//! GitHub repository activity and pull request polling.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use reqwest::{
+    StatusCode,
+    header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue},
+};
+use serde::Deserialize;
+use time::OffsetDateTime;
+use url::Url;
+
+use crate::config::ProviderConfig;
+use crate::domain::{
+    History, NativePush, NativePushes, ObservedPr, Pr, PrAction, PrFields, PrState, PrTransition,
+    Provider, PullObservation, PushObservation, PushState, RepoKey, RepoState,
+};
+
+use super::{
+    Adapter, Refresh, Repo,
+    http::{Error, Http, PageEnd, Pages, Pagination},
+};
+
+pub struct Github {
+    instance: String,
+    http: Http,
+}
+
+impl Github {
+    pub fn new(config: &ProviderConfig) -> Result<Self, Error> {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            ACCEPT,
+            HeaderValue::from_static("application/vnd.github+json"),
+        );
+        headers.insert(
+            "x-github-api-version",
+            HeaderValue::from_static("2022-11-28"),
+        );
+        if let Some(token) = &config.token {
+            let header = HeaderValue::from_str(&format!("Bearer {}", token.expose()))
+                .map_err(|_| Error::configuration("invalid GitHub authorization header"))?;
+            headers.insert(AUTHORIZATION, header);
+        }
+        Ok(Self {
+            instance: config.key.clone(),
+            http: Http::new(config.api_base.clone(), headers, Duration::from_secs(15))?,
+        })
+    }
+
+    fn repo_endpoint(&self, path: &str, suffix: &[&str]) -> Result<Url, Error> {
+        let (owner, name) = path
+            .split_once('/')
+            .filter(|(_, name)| !name.contains('/'))
+            .ok_or_else(|| Error::configuration("GitHub repository path must be owner/repo"))?;
+        let mut segments = vec!["repos", owner, name];
+        segments.extend_from_slice(suffix);
+        self.http.endpoint(&segments)
+    }
+
+    async fn pushes(&self, repo: &Repo, prior: &RepoState) -> Result<PushObservation, Error> {
+        let mut activity = self.repo_endpoint(repo.path(), &["activity"])?;
+        activity
+            .query_pairs_mut()
+            .append_pair("direction", "desc")
+            .append_pair("per_page", "100");
+        let history = &prior.push_history;
+        let continuing = prior.push == Some(PushState::Native);
+        let mut recovered_anchor = false;
+        let mut read_page = false;
+        let pages = self
+            .http
+            .pages(activity, Pagination::Link, |page: &[Activity]| {
+                read_page = true;
+                if !continuing {
+                    return true;
+                }
+                recovered_anchor |= page
+                    .iter()
+                    .any(|item| history.anchor.as_deref() == Some(&item.id.to_string()));
+                let through = history.anchor_at.or(prior.native_push_baseline);
+                page.iter()
+                    .any(|item| through.is_some_and(|at| item.pushed_at < at))
+                    && (recovered_anchor || history.anchor.is_none())
+            })
+            .await;
+        match pages {
+            Ok(pages) => Ok(PushObservation::Native(native_pushes(pages, history))),
+            Err(error) if !read_page && activity_unavailable(&error) => {
+                // Complete reads verify that the repository contents are accessible.
+                let (branches, tags) = tokio::join!(
+                    self.refs(repo, "branches", "heads"),
+                    self.refs(repo, "tags", "tags"),
+                );
+                let mut refs = branches?;
+                refs.extend(tags?);
+                Ok(PushObservation::Refs(refs))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn refs(
+        &self,
+        repo: &Repo,
+        route: &str,
+        namespace: &str,
+    ) -> Result<BTreeMap<String, String>, Error> {
+        let mut endpoint = self.repo_endpoint(repo.path(), &[route])?;
+        endpoint.query_pairs_mut().append_pair("per_page", "100");
+        let pages = self
+            .http
+            .pages::<Ref>(endpoint, Pagination::Link, |_| false)
+            .await?;
+        let mut refs = BTreeMap::new();
+        for item in pages.items {
+            if item.name.is_empty() || item.commit.sha.is_empty() {
+                return Err(Error::permanent("malformed GitHub ref"));
+            }
+            let name = format!("refs/{namespace}/{}", item.name);
+            if refs
+                .insert(name, item.commit.sha.clone())
+                .is_some_and(|old| old != item.commit.sha)
+            {
+                return Err(Error::permanent("GitHub ref changed during pagination"));
+            }
+        }
+        Ok(refs)
+    }
+
+    async fn pulls(&self, repo: &Repo, prior: &RepoState) -> Result<PullObservation, Error> {
+        let mut endpoint = self.repo_endpoint(repo.path(), &["pulls"])?;
+        endpoint
+            .query_pairs_mut()
+            .append_pair("state", "all")
+            .append_pair("per_page", "100");
+        let pages = self
+            .http
+            .pages::<Pull>(endpoint, Pagination::Link, |_| false)
+            .await?;
+        let mut observation = PullObservation::default();
+        let mut seen = BTreeSet::new();
+        for mut pull in pages.items {
+            let number = pull.number.to_string();
+            if !seen.insert(pull.number) {
+                return Err(Error::permanent("GitHub pull moved during pagination"));
+            }
+            let mut endpoint = self.repo_endpoint(repo.path(), &["issues", &number, "timeline"])?;
+            endpoint.query_pairs_mut().append_pair("per_page", "100");
+            let history = self
+                .http
+                .pages::<TimelineEvent>(endpoint, Pagination::Link, |_| false)
+                .await;
+            let mut transitions = match history {
+                Ok(pages) => timeline(&number, pages.items)?,
+                Err(Error::Permanent {
+                    status: Some(StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED),
+                    ..
+                }) => Vec::new(),
+                Err(error) => return Err(error),
+            };
+
+            if pull.needs_detail(&transitions) {
+                pull = self
+                    .http
+                    .get(self.repo_endpoint(repo.path(), &["pulls", &number])?)
+                    .await?;
+                if number != pull.number.to_string() {
+                    return Err(Error::permanent("GitHub pull details changed identity"));
+                }
+            }
+
+            // A creation preceding a lifecycle action is recoverable from
+            // created_at. Open snapshots otherwise supply current branch fields.
+            if let Some(created_at) = pull.created_at
+                && prior
+                    .pulls
+                    .baseline
+                    .is_some_and(|baseline| created_at > baseline)
+                && !prior.pulls.requests.contains_key(&number)
+                && transitions
+                    .first()
+                    .is_some_and(|event| event.occurred_at >= created_at)
+            {
+                transitions.insert(
+                    0,
+                    transition(
+                        format!("{number}:created"),
+                        &number,
+                        created_at,
+                        PrAction::Opened,
+                        PrState::Open,
+                    ),
+                );
+            }
+            let snapshot = pull.snapshot()?;
+            let stale = transitions.last().is_some_and(|event| {
+                snapshot.pr.state != event.observed.pr.state
+                    && pull
+                        .updated_at
+                        .is_none_or(|updated| updated <= event.occurred_at)
+            }) || prior.pulls.requests.get(&number).is_some_and(|tracked| {
+                pull.updated_at
+                    .zip(pull.created_at)
+                    .is_some_and(|(updated, created)| updated < created)
+                    && tracked.observed.pr.state != snapshot.pr.state
+            });
+            if !stale {
+                observation.snapshot.insert(number, snapshot);
+            }
+            observation.transitions.extend(transitions);
+        }
+        Ok(observation)
+    }
+}
+
+#[async_trait]
+impl Adapter for Github {
+    async fn resolve(&self, path: &str) -> Result<Repo, Error> {
+        let response: Repository = self.http.get(self.repo_endpoint(path, &[])?).await?;
+        let canonical_path = response.full_name.as_deref().unwrap_or(path);
+        self.repo_endpoint(canonical_path, &[])?;
+        let web_url = Url::parse(&response.html_url)
+            .map_err(|_| Error::permanent("malformed GitHub repository URL"))?;
+        Repo::new(
+            RepoKey {
+                provider: Provider::Github,
+                instance: self.instance.clone(),
+                id: response.id.to_string(),
+            },
+            web_url,
+            canonical_path.to_owned(),
+        )
+    }
+
+    async fn refresh(&self, repo: &Repo, previous: &RepoState) -> Refresh {
+        let observed_at = OffsetDateTime::now_utc();
+        let (pushes, pulls) = tokio::join!(self.pushes(repo, previous), self.pulls(repo, previous));
+        Refresh {
+            observed_at,
+            pushes,
+            pulls,
+        }
+    }
+}
+
+fn activity_unavailable(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Permanent {
+            status: Some(StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED),
+            ..
+        } | Error::Retryable {
+            status: Some(StatusCode::NOT_IMPLEMENTED),
+            retry_after: None,
+            ..
+        }
+    )
+}
+
+#[derive(Deserialize)]
+struct Repository {
+    id: u64,
+    html_url: String,
+    full_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Activity {
+    id: u64,
+    push_type: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pushed_at: OffsetDateTime,
+}
+
+impl Activity {
+    fn qualifies(&self) -> bool {
+        matches!(
+            self.push_type.as_str(),
+            "normal"
+                | "push"
+                | "force_push"
+                | "branch_creation"
+                | "branch_deletion"
+                | "pr_merge"
+                | "merge_queue_merge"
+        )
+    }
+}
+
+fn native_pushes(pages: Pages<Activity>, history: &History) -> NativePushes {
+    let mut seen = BTreeSet::new();
+    let mut records: Vec<_> = pages
+        .items
+        .into_iter()
+        .filter(Activity::qualifies)
+        .filter_map(|item| {
+            let id = item.id.to_string();
+            seen.insert(id.clone()).then_some(NativePush {
+                id,
+                occurred_at: item.pushed_at,
+            })
+        })
+        .collect();
+    records.reverse();
+    records.sort_by_key(|item| item.occurred_at);
+    let gap = pages.end == PageEnd::Exhausted
+        && history.anchor_at.is_some_and(|anchor| {
+            records
+                .first()
+                .is_some_and(|oldest| oldest.occurred_at > anchor)
+                && seen.is_disjoint(&history.seen)
+        });
+    NativePushes { records, gap }
+}
+
+#[derive(Deserialize)]
+struct Ref {
+    name: String,
+    commit: Commit,
+}
+
+#[derive(Deserialize)]
+struct Commit {
+    sha: String,
+}
+
+#[derive(Deserialize)]
+struct Pull {
+    number: u64,
+    state: String,
+    merged: Option<bool>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    merged_at: Option<OffsetDateTime>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    created_at: Option<OffsetDateTime>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    updated_at: Option<OffsetDateTime>,
+    head: PullRef,
+    base: PullRef,
+}
+
+#[derive(Deserialize)]
+struct PullRef {
+    sha: Option<String>,
+    #[serde(rename = "ref")]
+    name: Option<String>,
+    repo: Option<PullRepo>,
+}
+
+#[derive(Deserialize)]
+struct PullRepo {
+    html_url: Option<String>,
+}
+
+impl Pull {
+    fn needs_detail(&self, transitions: &[PrTransition]) -> bool {
+        (self.state == "closed" && self.merged.is_none() && self.merged_at.is_none())
+            || transitions.last().is_some_and(|event| {
+                self.current_state().ok() != Some(event.observed.pr.state)
+                    && self
+                        .updated_at
+                        .is_none_or(|updated| updated <= event.occurred_at)
+            })
+    }
+
+    fn current_state(&self) -> Result<PrState, Error> {
+        match self.state.as_str() {
+            "open" => Ok(PrState::Open),
+            "closed" if self.merged == Some(true) || self.merged_at.is_some() => {
+                Ok(PrState::Merged)
+            }
+            "closed" => Ok(PrState::Closed),
+            _ => Err(Error::permanent("unknown GitHub pull state")),
+        }
+    }
+
+    fn snapshot(&self) -> Result<ObservedPr, Error> {
+        Ok(ObservedPr {
+            pr: Pr {
+                state: self.current_state()?,
+                head: self.head.sha.clone(),
+                fields: PrFields {
+                    source_repo: self
+                        .head
+                        .repo
+                        .as_ref()
+                        .and_then(|repo| repo.html_url.clone()),
+                    source_branch: self.head.name.clone(),
+                    target_repo: self
+                        .base
+                        .repo
+                        .as_ref()
+                        .and_then(|repo| repo.html_url.clone()),
+                    target_branch: self.base.name.clone(),
+                },
+            },
+            revision: None,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct TimelineEvent {
+    event: String,
+    id: Option<u64>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    created_at: Option<OffsetDateTime>,
+}
+
+fn timeline(number: &str, events: Vec<TimelineEvent>) -> Result<Vec<PrTransition>, Error> {
+    let mut transitions = Vec::new();
+    let mut seen = BTreeSet::new();
+    for item in events {
+        let (action, state) = match item.event.as_str() {
+            "closed" => (PrAction::Closed, PrState::Closed),
+            "reopened" => (PrAction::Reopened, PrState::Open),
+            "merged" => (PrAction::Merged, PrState::Merged),
+            _ => continue,
+        };
+        let (Some(id), Some(at)) = (item.id, item.created_at) else {
+            return Err(Error::permanent(
+                "missing GitHub lifecycle event identity or time",
+            ));
+        };
+        if seen.insert(id) {
+            transitions.push(transition(
+                format!("{number}:timeline:{id}"),
+                number,
+                at,
+                action,
+                state,
+            ));
+        }
+    }
+    transitions.sort_by_key(|event| event.occurred_at);
+    if let Some(merge) = transitions
+        .iter()
+        .position(|event| event.action == PrAction::Merged)
+    {
+        let merged_at = transitions[merge].occurred_at;
+        let previous_close = merge.checked_sub(1).filter(|index| {
+            let prior = &transitions[*index];
+            prior.action == PrAction::Closed && prior.occurred_at == merged_at
+        });
+        transitions.truncate(merge + 1);
+        if let Some(index) = previous_close {
+            transitions.remove(index);
+        }
+    }
+    Ok(transitions)
+}
+
+fn transition(
+    id: String,
+    number: &str,
+    occurred_at: OffsetDateTime,
+    action: PrAction,
+    state: PrState,
+) -> PrTransition {
+    PrTransition {
+        id,
+        pr_id: number.to_owned(),
+        occurred_at,
+        action,
+        observed: ObservedPr {
+            pr: Pr {
+                state,
+                head: None,
+                fields: PrFields::default(),
+            },
+            revision: None,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn activity_keeps_documented_push_records_in_chronological_order() {
+        let at = "2026-01-01T00:00:00Z";
+        let types = [
+            "normal",
+            "force_push",
+            "branch_creation",
+            "branch_deletion",
+            "pr_merge",
+            "merge_queue_merge",
+            "unknown",
+        ];
+        let mut items: Vec<Activity> = types
+            .iter()
+            .enumerate()
+            .map(|(id, kind)| {
+                serde_json::from_value(json!({"id": id + 1, "pushed_at": at, "push_type": kind}))
+                    .unwrap()
+            })
+            .collect();
+        items.push(
+            serde_json::from_value(json!({"id": 1, "pushed_at": at, "push_type": "normal"}))
+                .unwrap(),
+        );
+        let native = native_pushes(
+            Pages {
+                items,
+                end: PageEnd::Exhausted,
+            },
+            &History::default(),
+        );
+        assert_eq!(
+            native
+                .records
+                .into_iter()
+                .map(|record| record.id)
+                .collect::<Vec<_>>(),
+            ["6", "5", "4", "3", "2", "1"]
+        );
+        assert!(!native.gap);
+    }
+
+    #[tokio::test]
+    async fn missing_continuation_does_not_switch_to_ref_snapshots() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{path, query_param},
+        };
+
+        let server = MockServer::start().await;
+        Mock::given(path("/repos/owner/project/activity"))
+            .and(query_param("per_page", "100"))
+            .respond_with(ResponseTemplate::new(200)
+                .insert_header("Link", "</repos/owner/project/activity?page=2>; rel=next")
+                .set_body_json(json!([{"id": 2, "pushed_at": "2026-01-01T00:00:01Z", "push_type": "normal"}])))
+            .mount(&server).await;
+        Mock::given(path("/repos/owner/project/activity"))
+            .and(query_param("page", "2"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        for suffix in ["branches", "tags"] {
+            Mock::given(path(format!("/repos/owner/project/{suffix}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+                .mount(&server)
+                .await;
+        }
+
+        let base = Url::parse(&server.uri()).unwrap();
+        let github = Github {
+            instance: "test".into(),
+            http: Http::new(base, HeaderMap::new(), Duration::from_secs(2)).unwrap(),
+        };
+        let repo = Repo::new(
+            RepoKey {
+                provider: Provider::Github,
+                instance: "test".into(),
+                id: "42".into(),
+            },
+            Url::parse("https://github.example/owner/project").unwrap(),
+            "owner/project".into(),
+        )
+        .unwrap();
+        let previous = RepoState {
+            push: Some(PushState::Native),
+            push_history: History {
+                anchor: Some("1".into()),
+                anchor_at: Some(OffsetDateTime::UNIX_EPOCH),
+                ..History::default()
+            },
+            ..RepoState::default()
+        };
+        assert!(matches!(
+            github.pushes(&repo, &previous).await,
+            Err(Error::Permanent {
+                status: Some(StatusCode::NOT_FOUND),
+                ..
+            })
+        ));
+        let observation = github.pushes(&repo, &RepoState::default()).await.unwrap();
+        assert!(matches!(observation, PushObservation::Native(_)));
+    }
+
+    #[test]
+    fn timeline_preserves_close_before_reopen_and_suppresses_merge_close() {
+        let events = serde_json::from_value(json!([
+            {"id": 1, "event": "closed", "created_at": "2026-01-01T00:00:00Z"},
+            {"id": 2, "event": "reopened", "created_at": "2026-01-01T00:01:00Z"},
+            {"id": 3, "event": "merged", "created_at": "2026-01-01T00:02:00Z"},
+            {"id": 4, "event": "closed", "created_at": "2026-01-01T00:02:00Z"}
+        ]))
+        .unwrap();
+        let transitions = timeline("1", events).unwrap();
+        assert_eq!(
+            transitions
+                .iter()
+                .map(|event| event.action)
+                .collect::<Vec<_>>(),
+            [PrAction::Closed, PrAction::Reopened, PrAction::Merged]
+        );
+        assert!(
+            transitions
+                .iter()
+                .all(|event| event.observed.pr.head.is_none())
+        );
+    }
+}

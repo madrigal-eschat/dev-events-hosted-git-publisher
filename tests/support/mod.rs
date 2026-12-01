@@ -1,0 +1,183 @@
+use std::{
+    io::Write,
+    net::{Ipv4Addr, TcpListener},
+    path::Path,
+    process::{Child, Command, Stdio},
+    time::Duration,
+};
+
+use rumqttc::{AsyncClient, Event, EventLoop, MqttOptions, Packet, QoS};
+use serde_json::Value;
+use tempfile::TempDir;
+use tokio::{
+    net::TcpStream,
+    time::{sleep, timeout},
+};
+
+const DEADLINE: Duration = Duration::from_secs(10);
+
+pub struct Process(Child);
+
+impl Process {
+    pub fn spawn(command: &mut Command) -> Self {
+        Self(
+            command
+                .spawn()
+                .unwrap_or_else(|error| panic!("could not start {command:?}: {error}")),
+        )
+    }
+
+    pub async fn terminate(&mut self) {
+        let status = Command::new("kill")
+            .args(["-TERM", &self.0.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        timeout(DEADLINE, async {
+            loop {
+                if let Some(status) = self.0.try_wait().unwrap() {
+                    assert!(status.success(), "publisher exited with {status}");
+                    return;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("publisher did not shut down");
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+pub async fn mqtt_broker(directory: &TempDir) -> (Process, u16) {
+    let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let config = directory.path().join("mosquitto.conf");
+    std::fs::write(
+        &config,
+        format!("listener {port} 127.0.0.1\nallow_anonymous true\npersistence false\n"),
+    )
+    .unwrap();
+    let broker = Process::spawn(
+        Command::new("mosquitto")
+            .arg("-c")
+            .arg(config)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    );
+    timeout(DEADLINE, async {
+        while TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .is_err()
+        {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Mosquitto did not start");
+    (broker, port)
+}
+
+pub struct Subscriber {
+    _client: AsyncClient,
+    events: EventLoop,
+    topic: String,
+}
+
+impl Subscriber {
+    pub async fn connect(port: u16, topic: &str) -> Self {
+        let (client, mut events) =
+            AsyncClient::new(MqttOptions::new("e2e-subscriber", "127.0.0.1", port), 10);
+        client.subscribe(topic, QoS::AtLeastOnce).await.unwrap();
+        timeout(DEADLINE, async {
+            loop {
+                if let Event::Incoming(Packet::SubAck(ack)) = events.poll().await.unwrap() {
+                    assert_eq!(
+                        ack.return_codes,
+                        [rumqttc::SubscribeReasonCode::Success(QoS::AtLeastOnce)]
+                    );
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("MQTT subscriber did not become ready");
+        Self {
+            _client: client,
+            events,
+            topic: topic.to_owned(),
+        }
+    }
+
+    pub async fn receive(&mut self) -> Value {
+        timeout(DEADLINE, self.next())
+            .await
+            .expect("no MQTT event received")
+    }
+
+    pub async fn expect_quiet(&mut self, duration: Duration) {
+        let message = timeout(duration, self.next()).await;
+        assert!(message.is_err(), "unexpected MQTT event: {message:?}");
+    }
+
+    async fn next(&mut self) -> Value {
+        loop {
+            if let Event::Incoming(Packet::Publish(message)) = self.events.poll().await.unwrap() {
+                assert_eq!(message.topic, self.topic);
+                assert_eq!(message.qos, QoS::AtLeastOnce);
+                assert!(!message.retain);
+                return serde_json::from_slice(&message.payload).unwrap();
+            }
+        }
+    }
+}
+
+pub async fn wait_for_baseline(path: &Path) {
+    timeout(DEADLINE, async {
+        loop {
+            let state = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .and_then(|db| db.query_row(
+                    "SELECT state_json FROM repo_state WHERE provider='github' AND instance='test' AND repo_id='42'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                ));
+            if let Ok(state) = state {
+                let state: Value = serde_json::from_str(&state).unwrap();
+                assert_eq!(state["push"], "native");
+                assert!(!state["pulls"]["baseline"].is_null());
+                return;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    }).await.expect("publisher did not commit its first baseline");
+}
+
+pub fn validate_contract(events: &[Value]) {
+    let mut node = Command::new("node")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args([
+            "-e",
+            r#"
+const ajv = new (require("ajv"))({ allErrors: true });
+require("ajv-formats")(ajv);
+const validate = ajv.compile(require("./schemas/devevents.schema.json"));
+for (const event of JSON.parse(require("fs").readFileSync(0, "utf8"))) {
+    if (!validate(event)) throw new Error(JSON.stringify(validate.errors));
+}
+"#,
+        ])
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("Node is required for locked Ajv schema validation");
+    serde_json::to_writer(node.stdin.as_mut().unwrap(), events).unwrap();
+    node.stdin.take().unwrap().flush().unwrap();
+    assert!(node.wait().unwrap().success());
+}
