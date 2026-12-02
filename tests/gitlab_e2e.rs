@@ -33,25 +33,39 @@ async fn gitlab_polling() {
         .mount(&server)
         .await;
     Mock::given(path("/projects/42/events"))
+        .and(query_param("page", "3"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(path("/projects/42/events"))
         .and(query_param("page", "2"))
+        .and(query_param("action", "pushed"))
         .respond_with({
             let stage = stage.clone();
             move |_: &Request| {
-                if stage.load(Ordering::SeqCst) == 2 {
-                    ResponseTemplate::new(500)
-                } else {
-                    ok(json!([{"id":1,"created_at": OLD,"push_data":{"ref_count":0}}]))
+                let anchor = json!({"id":1,"created_at": OLD,"push_data":{"action":"removed","ref_type":"branch"}});
+                match stage.load(Ordering::SeqCst) {
+                    2 => ResponseTemplate::new(500),
+                    3 => ok(json!([anchor, {
+                        "id": 0, "created_at": "2019-12-31T23:59:00Z",
+                        "push_data": {"action":"created","ref_type":"branch"}
+                    }])).insert_header("x-next-page", "3"),
+                    _ => ok(json!([anchor])),
                 }
             }
         })
         .mount(&server)
         .await;
-    Mock::given(path("/projects/42/events")).and(query_param("sort", "desc"))
+    Mock::given(path("/projects/42/events")).and(query_param("sort", "desc")).and(query_param("action", "pushed"))
         .respond_with({
             let stage = stage.clone();
             move |_: &Request| {
                 let items = if stage.load(Ordering::SeqCst) >= 2 {
-                    json!([{"id":2,"created_at": now(),"push_data":{"ref_count":4,"commit_count":0}}])
+                    json!([
+                        {"id":3,"created_at":"2019-12-31T23:59:30Z","push_data":{"action":"created","ref_type":"branch"}},
+                        {"id":2,"created_at": now(),"push_data":{"ref_count":4,"commit_count":0}}
+                    ])
                 } else { json!([]) };
                 ok(items).insert_header("x-next-page","2")
             }

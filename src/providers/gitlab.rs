@@ -81,19 +81,29 @@ impl Gitlab {
         let after = (anchor_at.date() - time::Duration::DAY).to_string();
         url.query_pairs_mut()
             .append_pair("after", &after)
+            .append_pair("action", "pushed")
             .append_pair("sort", "desc")
             .append_pair("per_page", "100");
+        let history = &prior.push_history;
         let mut read_page = false;
+        let mut found_anchor = false;
         let pages = self
             .http
-            .pages::<Activity>(url, Pagination::Gitlab, |_| {
+            .pages::<Activity>(url, Pagination::Gitlab, |page| {
                 read_page = true;
+                // GitLab can order the feed by ID. Older timestamps alone
+                // don't establish overlap if the saved event hasn't appeared.
+                for item in page {
+                    if found_anchor && item.created_at < anchor_at {
+                        return true;
+                    }
+                    found_anchor |= history.anchor.as_deref() == Some(&item.id.to_string());
+                }
                 false
             })
             .await;
         match pages {
             Ok(pages) => {
-                let history = &prior.push_history;
                 let gap = history.anchor.is_some()
                     && !pages.items.iter().any(|item| {
                         item.created_at < anchor_at
