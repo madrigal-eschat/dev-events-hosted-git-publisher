@@ -28,6 +28,8 @@ const OLD: &str = "2020-01-01T00:00:00Z";
 
 #[tokio::test]
 async fn github_polling() {
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let disabled_bind = occupied.local_addr().unwrap();
     let directory = tempdir().unwrap();
     let (_broker, port) = mqtt_broker(&directory).await;
     let mut subscriber = Subscriber::connect(port, TOPIC).await;
@@ -50,7 +52,7 @@ topic = "{TOPIC}"
 client_id = "github-e2e"
 [http]
 enabled = false
-bind = "127.0.0.1:1"
+bind = "{disabled_bind}"
 [[providers]]
 key = "test"
 kind = "github"
@@ -331,3 +333,186 @@ path = "{path}"
 
 #[path = "fixtures/codeberg.rs"]
 mod codeberg;
+
+#[tokio::test]
+async fn github_webhooks_wake_and_coalesce_while_polling() {
+    use reqwest::StatusCode;
+    use tokio::time::{sleep, timeout};
+
+    let directory = tempdir().unwrap();
+    let (_broker, port) = mqtt_broker(&directory).await;
+    let mut subscriber = Subscriber::connect(port, TOPIC).await;
+    let server = MockServer::start().await;
+    github_fixture(&server, Arc::new(AtomicUsize::new(0))).await;
+
+    let polls = Arc::new(AtomicUsize::new(0));
+    let observed = polls.clone();
+    // Replace the activity route so we can delay the initial poll and count
+    // every refresh without using MQTT silence as a proxy for API traffic.
+    Mock::given(method("GET"))
+        .and(path("/repos/upstream/project/activity"))
+        .respond_with(move |_: &Request| {
+            let count = observed.fetch_add(1, Ordering::SeqCst);
+            let older = json!({"id": 80, "activity_type": "push", "timestamp": OLD});
+            if count == 0 {
+                ResponseTemplate::new(200)
+                    .set_body_json(json!([older]))
+                    .set_delay(Duration::from_secs(3))
+            } else {
+                ResponseTemplate::new(200).set_body_json(json!([
+                    {"id": 81, "activity_type": "push", "timestamp": now()},
+                    older
+                ]))
+            }
+        })
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let bind = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let database = directory.path().join("publisher.sqlite");
+    let config = directory.path().join("publisher.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+database = {database:?}
+max_concurrent_refreshes = 1
+[mqtt]
+host = "127.0.0.1"
+port = {port}
+topic = "{TOPIC}"
+client_id = "github-webhooks-e2e"
+[http]
+enabled = true
+bind = "{bind}"
+[[providers]]
+key = "test"
+kind = "github"
+api_base = "{}/"
+poll_interval_seconds = 4
+token_env = "GITHUB_E2E_TOKEN"
+webhook_secret_env = "GITHUB_E2E_SECRET"
+[[providers.repositories]]
+path = "alias/project"
+"#,
+            server.uri()
+        ),
+    )
+    .unwrap();
+    let mut publisher = Process::spawn(
+        Command::new(env!("CARGO_BIN_EXE_dev-events-hosted-git-publisher"))
+            .arg("--config")
+            .arg(config)
+            .env("GITHUB_E2E_TOKEN", "example-token")
+            .env("GITHUB_E2E_SECRET", "example-secret"),
+    );
+
+    timeout(Duration::from_secs(2), async {
+        while polls.load(Ordering::SeqCst) == 0
+            || tokio::net::TcpStream::connect(bind).await.is_err()
+        {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("webhook listener and the first poll should start");
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(500))
+        .build()
+        .unwrap();
+    let send = |instance, event, signature, body: &'static str| {
+        client
+            .post(format!("http://{bind}/webhooks/{instance}"))
+            .header("x-github-event", event)
+            .header("x-hub-signature-256", signature)
+            .body(body)
+            .send()
+    };
+    let body = r#"{"repository":{"id":42}}"#;
+    let signature = "sha256=2098dadba521742fcdd73e5c3d2ca46070a83d30110b6afc9dfbbae438030e51";
+    assert_eq!(
+        send("missing", "push", signature, body)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        send("test", "ping", signature, body)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    for _ in 0..5 {
+        assert_eq!(
+            send("test", "push", signature, body)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::ACCEPTED
+        );
+    }
+    assert_eq!(polls.load(Ordering::SeqCst), 1);
+    let event = timeout(Duration::from_secs(4), subscriber.receive())
+        .await
+        .expect("the follow-up poll should publish before the ordinary interval");
+    assert_eq!(event["type"], "devevents.vcs.pushed");
+    validate_contract(&[event]);
+    assert_eq!(polls.load(Ordering::SeqCst), 2);
+
+    assert_eq!(
+        send("test", "push", "sha256=bad", body)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        send(
+            "test",
+            "push",
+            "sha256=0f9b8fec2b6c457b567b189c791c1d3f8ece5db30240436ddf9768c9b51ad2e3",
+            r#"{"repository":{"id":99}}"#,
+        )
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        send(
+            "test",
+            "push",
+            "sha256=0c458db81cf5582d0af2e27ba010743e6dcacb6c5c34b62a5c76754e38584753",
+            "{"
+        )
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let oversized = client
+        .post(format!("http://{bind}/webhooks/test"))
+        .header("x-github-event", "push")
+        .header("x-hub-signature-256", signature)
+        .body(vec![b' '; 2 * 1024 * 1024 + 1])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    sleep(Duration::from_millis(300)).await;
+    assert_eq!(polls.load(Ordering::SeqCst), 2);
+    timeout(Duration::from_secs(5), async {
+        while polls.load(Ordering::SeqCst) < 3 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("ordinary polling should still run without webhooks");
+    publisher.terminate().await;
+}

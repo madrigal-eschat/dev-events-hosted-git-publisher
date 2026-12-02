@@ -61,13 +61,17 @@ pub enum Wake {
 }
 
 pub struct Running {
-    adapters: HashMap<String, Arc<dyn Adapter>>,
-    wakers: HashMap<RepoKey, mpsc::Sender<()>>,
-    shutdown: CancellationToken,
+    pub(crate) registry: Arc<Registry>,
     supervisor: JoinHandle<Result<(), Error>>,
 }
 
-impl Running {
+pub(crate) struct Registry {
+    adapters: HashMap<String, Arc<dyn Adapter>>,
+    wakers: HashMap<RepoKey, mpsc::Sender<()>>,
+    shutdown: CancellationToken,
+}
+
+impl Registry {
     pub fn adapter(&self, instance: &str) -> Option<&Arc<dyn Adapter>> {
         self.adapters.get(instance)
     }
@@ -83,6 +87,16 @@ impl Running {
             Ok(()) | Err(mpsc::error::TrySendError::Full(())) => Wake::Queued,
             Err(mpsc::error::TrySendError::Closed(())) => Wake::Closed,
         }
+    }
+}
+
+impl Running {
+    pub fn adapter(&self, instance: &str) -> Option<&Arc<dyn Adapter>> {
+        self.registry.adapter(instance)
+    }
+
+    pub fn wake(&self, key: &RepoKey) -> Wake {
+        self.registry.wake(key)
     }
 
     pub async fn wait(self) -> Result<(), Error> {
@@ -191,9 +205,11 @@ pub async fn start(config: Config, shutdown: CancellationToken) -> Result<Runnin
         failure.map_or(Ok(()), |error| Err(Error::Task(error)))
     });
     Ok(Running {
-        adapters,
-        wakers,
-        shutdown,
+        registry: Arc::new(Registry {
+            adapters,
+            wakers,
+            shutdown,
+        }),
         supervisor,
     })
 }
@@ -358,6 +374,91 @@ mod tests {
             self.0.notify_one();
             std::future::pending().await
         }
+    }
+
+    struct ThrottledAdapter {
+        observed: mpsc::UnboundedSender<Instant>,
+        finish_first: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl Adapter for ThrottledAdapter {
+        async fn resolve(&self, _: &str) -> Result<Repo, http::Error> {
+            unreachable!("poll task already has a resolved repository")
+        }
+
+        async fn refresh(&self, _: &Repo, _: &RepoState) -> Refresh {
+            self.observed.send(Instant::now()).unwrap();
+            self.finish_first.notified().await;
+            let throttled = || http::Error::Retryable {
+                context: "fixture rate limit",
+                status: Some(reqwest::StatusCode::TOO_MANY_REQUESTS),
+                retry_after: Some(Duration::from_secs(30)),
+            };
+            Refresh {
+                observed_at: OffsetDateTime::now_utc(),
+                pushes: Err(throttled()),
+                pulls: Err(throttled()),
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_wakes_respect_retry_after() {
+        let config = Config::parse(include_str!("../config.example.toml"), |_| None).unwrap();
+        let repo = Repo::new(
+            RepoKey {
+                provider: Provider::Github,
+                instance: "test".into(),
+                id: "42".into(),
+            },
+            url::Url::parse("https://github.example/test/project").unwrap(),
+            "test/project".into(),
+        )
+        .unwrap();
+        let (observed, mut starts) = mpsc::unbounded_channel();
+        let adapter = Arc::new(ThrottledAdapter {
+            observed,
+            finish_first: tokio::sync::Notify::new(),
+        });
+        let shutdown = CancellationToken::new();
+        let (sender, wake) = mpsc::channel(1);
+        let task = tokio::spawn(
+            Poll {
+                repo,
+                repository: config.providers[0].repositories[0].clone(),
+                adapter: adapter.clone(),
+                interval: Duration::from_secs(300),
+                topic: config.mqtt.topic,
+                store: Store::open(":memory:").await.unwrap(),
+                permits: Arc::new(Semaphore::new(1)),
+                shutdown: shutdown.clone(),
+                wake,
+            }
+            .run(),
+        );
+
+        let first = starts.recv().await.unwrap();
+        sender.try_send(()).unwrap();
+        adapter.finish_first.notify_one();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(29), starts.recv())
+                .await
+                .is_err()
+        );
+        assert!(matches!(
+            sender.try_send(()),
+            Err(mpsc::error::TrySendError::Full(()))
+        ));
+        let second = tokio::time::timeout(Duration::from_secs(2), starts.recv())
+            .await
+            .expect("retry deadline should trigger a refresh")
+            .unwrap();
+        assert!(second.duration_since(first) >= Duration::from_secs(30));
+        // The retry already satisfied the wake and freed the slot for the next delivery.
+        sender.try_send(()).unwrap();
+        shutdown.cancel();
+        task.await.unwrap();
     }
 
     #[tokio::test]

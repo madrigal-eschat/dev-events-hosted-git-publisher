@@ -12,14 +12,14 @@ use serde::Deserialize;
 use time::OffsetDateTime;
 use url::Url;
 
-use crate::config::ProviderConfig;
+use crate::config::{ProviderConfig, Secret};
 use crate::domain::{
     History, NativePush, NativePushes, ObservedPr, Pr, PrAction, PrFields, PrState, PrTransition,
     Provider, PullObservation, PushObservation, PushState, RepoKey, RepoState,
 };
 
 use super::{
-    Adapter, Refresh, Repo,
+    Adapter, HookError, Refresh, Repo, hooks,
     http::{Error, Http, PageEnd, Pages, Pagination},
 };
 
@@ -28,6 +28,7 @@ use super::{
 const PULL_OVERLAP: time::Duration = time::Duration::minutes(5);
 
 pub struct Github {
+    webhook_secret: Option<Secret>,
     instance: String,
     http: Http,
 }
@@ -49,6 +50,7 @@ impl Github {
             headers.insert(AUTHORIZATION, header);
         }
         Ok(Self {
+            webhook_secret: config.webhook_secret.clone(),
             instance: config.key.clone(),
             http: Http::new(config.api_base.clone(), headers, Duration::from_secs(15))?
                 .with_github_rate_limits(),
@@ -273,6 +275,20 @@ impl Github {
 
 #[async_trait]
 impl Adapter for Github {
+    fn verify_hook(
+        &self,
+        headers: &reqwest::header::HeaderMap,
+        raw: &[u8],
+    ) -> Result<Option<RepoKey>, HookError> {
+        hooks::verify(
+            Provider::Github,
+            &self.instance,
+            self.webhook_secret.as_ref(),
+            headers,
+            raw,
+        )
+    }
+
     async fn resolve(&self, path: &str) -> Result<Repo, Error> {
         let response: Repository = self.http.get(self.repo_endpoint(path, &[])?).await?;
         let canonical_path = response.full_name.as_deref().unwrap_or(path);
@@ -680,6 +696,7 @@ mod tests {
                 ]))
             }).mount(&server).await;
         let github = Github {
+            webhook_secret: None,
             instance: "test".into(),
             http: Http::new(
                 Url::parse(&server.uri()).unwrap(),
@@ -752,6 +769,7 @@ mod tests {
 
         let base = Url::parse(&server.uri()).unwrap();
         let github = Github {
+            webhook_secret: None,
             instance: "test".into(),
             http: Http::new(base, HeaderMap::new(), Duration::from_secs(2)).unwrap(),
         };
@@ -881,6 +899,7 @@ mod tests {
             .await;
 
         let github = Github {
+            webhook_secret: None,
             instance: "test".into(),
             http: Http::new(
                 Url::parse(&server.uri()).unwrap(),
@@ -927,6 +946,7 @@ mod tests {
             .mount(&server)
             .await;
         let github = Github {
+            webhook_secret: None,
             instance: "test".into(),
             http: Http::new(
                 Url::parse(&server.uri()).unwrap(),

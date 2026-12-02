@@ -9,11 +9,11 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use url::Url;
 
 use super::{
-    Adapter, Refresh, Repo,
+    Adapter, HookError, Refresh, Repo, hooks,
     http::{Error, Http, Pagination},
 };
 use crate::{
-    config::ProviderConfig,
+    config::{ProviderConfig, Secret},
     domain::{
         ObservedPr, Pr, PrAction, PrFields, PrState, Provider, PullObservation, PushObservation,
         RepoKey, RepoState,
@@ -23,6 +23,7 @@ use crate::{
 const VALUES: Pagination = Pagination::BodyNext { items: "values" };
 
 pub struct Bitbucket {
+    webhook_secret: Option<Secret>,
     instance: String,
     http: Http,
 }
@@ -36,6 +37,7 @@ impl Bitbucket {
             headers.insert(AUTHORIZATION, header);
         }
         Ok(Self {
+            webhook_secret: config.webhook_secret.clone(),
             instance: config.key.clone(),
             http: Http::new(config.api_base.clone(), headers, Duration::from_secs(15))?,
         })
@@ -122,6 +124,20 @@ impl Bitbucket {
 
 #[async_trait]
 impl Adapter for Bitbucket {
+    fn verify_hook(
+        &self,
+        headers: &reqwest::header::HeaderMap,
+        raw: &[u8],
+    ) -> Result<Option<RepoKey>, HookError> {
+        hooks::verify(
+            Provider::Bitbucket,
+            &self.instance,
+            self.webhook_secret.as_ref(),
+            headers,
+            raw,
+        )
+    }
+
     async fn resolve(&self, path: &str) -> Result<Repo, Error> {
         let repo = self
             .http

@@ -4,6 +4,8 @@ pub mod github;
 pub mod gitlab;
 pub mod http;
 
+mod hooks;
+
 #[cfg(test)]
 mod http_tests;
 
@@ -91,8 +93,8 @@ pub trait Adapter: Send + Sync {
 
     async fn refresh(&self, repo: &Repo, previous: &RepoState) -> Refresh;
 
-    /// Return the canonical provider repository ID after authenticating raw.
-    fn verify_hook(&self, _headers: &HeaderMap, _raw: &[u8]) -> Result<String, HookError> {
+    /// Authenticate raw and return the canonical target, if the event can wake a poll.
+    fn verify_hook(&self, _headers: &HeaderMap, _raw: &[u8]) -> Result<Option<RepoKey>, HookError> {
         Err(HookError::Unavailable)
     }
 }

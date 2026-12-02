@@ -16,11 +16,11 @@ use tokio::sync::Mutex;
 use url::Url;
 
 use super::{
-    Adapter, Refresh, Repo,
+    Adapter, HookError, Refresh, Repo, hooks,
     http::{Error, Http, Pagination},
 };
 use crate::{
-    config::ProviderConfig,
+    config::{ProviderConfig, Secret},
     domain::{
         NativePush, NativePushes, ObservedPr, Pr, PrAction, PrFields, PrState, PrTransition,
         Provider, PullObservation, PushObservation, PushState, RepoKey, RepoState,
@@ -39,6 +39,7 @@ const TIMELINE: Pagination = Pagination::Forgejo {
 const CAPABILITY_TTL: Duration = Duration::from_secs(60);
 
 pub struct Codeberg {
+    webhook_secret: Option<Secret>,
     instance: String,
     http: Http,
     authenticated: bool,
@@ -55,6 +56,7 @@ impl Codeberg {
             headers.insert(AUTHORIZATION, header);
         }
         Ok(Self {
+            webhook_secret: config.webhook_secret.clone(),
             instance: config.key.clone(),
             http: Http::new(config.api_base.clone(), headers, Duration::from_secs(15))?,
             authenticated: config.token.is_some(),
@@ -343,6 +345,20 @@ impl Codeberg {
 
 #[async_trait]
 impl Adapter for Codeberg {
+    fn verify_hook(
+        &self,
+        headers: &reqwest::header::HeaderMap,
+        raw: &[u8],
+    ) -> Result<Option<RepoKey>, HookError> {
+        hooks::verify(
+            Provider::Codeberg,
+            &self.instance,
+            self.webhook_secret.as_ref(),
+            headers,
+            raw,
+        )
+    }
+
     async fn resolve(&self, path: &str) -> Result<Repo, Error> {
         let repo: Repository = self.http.get(self.endpoint(path, &[])?).await?;
         let path = repo.full_name.as_deref().unwrap_or(path);

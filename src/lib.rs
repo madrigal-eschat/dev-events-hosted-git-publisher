@@ -7,6 +7,7 @@ pub mod outbox;
 pub mod providers;
 pub mod reconcile;
 pub mod store;
+pub mod webhooks;
 pub mod worker;
 
 #[cfg(test)]
