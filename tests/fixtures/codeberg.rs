@@ -14,6 +14,12 @@ async fn codeberg_polling() {
         .expect(1)
         .mount(&server)
         .await;
+    Mock::given(path("/user"))
+        .and(header("authorization", "token fixture-token"))
+        .respond_with(ok(json!({"is_admin":true})))
+        .expect(1)
+        .mount(&server)
+        .await;
     let feeds = "/repos/team/project/activities/feeds";
     Mock::given(path(feeds))
         .and(query_param("page", "2"))
@@ -115,7 +121,12 @@ fn ok(body: Value) -> ResponseTemplate {
 }
 
 fn activity(id: u64, action: &str, reference: &str, created: &str) -> Value {
-    json!({"id":id,"op_type":action,"ref_name":reference,"created":created})
+    let content = if action == "commit_repo" {
+        r#"{"HeadCommit":{"Sha1":"abc"},"Commits":[]}"#
+    } else {
+        ""
+    };
+    json!({"id":id,"op_type":action,"ref_name":reference,"created":created,"content":content})
 }
 
 fn pull(number: u64, state: &str, merged: bool, sha: &str) -> Value {
@@ -126,35 +137,30 @@ fn pull(number: u64, state: &str, merged: bool, sha: &str) -> Value {
         "created_at":if number == 2 {now()} else {OLD.into()},"updated_at":now()})
 }
 
-#[tokio::test]
-async fn codeberg_uses_complete_refs_only_when_activity_is_unavailable() {
-    use dev_events_hosted_git_publisher::{
-        config::Config,
-        domain::{PushObservation, PushState, RepoState},
-        providers::{Adapter, codeberg::Codeberg},
-        reconcile::reconcile,
+fn codeberg_adapter(
+    server: &MockServer,
+    authenticated: bool,
+) -> dev_events_hosted_git_publisher::providers::codeberg::Codeberg {
+    use dev_events_hosted_git_publisher::{config::Config, providers::codeberg::Codeberg};
+    let config = include_str!("../../config.example.toml")
+        .replace("kind = \"github\"", "kind = \"codeberg\"")
+        .replace("https://api.github.com/", &server.uri())
+        .replace("github/rest-api-description", "team/project");
+    let config = if authenticated {
+        config.replace("# token_env", "token_env")
+    } else {
+        config
     };
+    let config = Config::parse(&config, |_| Some("fixture-token".into())).unwrap();
+    Codeberg::new(&config.providers[0]).unwrap()
+}
 
-    let server = MockServer::start().await;
-    let calls = Arc::new(AtomicUsize::new(0));
+async fn mock_repository_and_refs(server: &MockServer, ref_reads: u64) {
     Mock::given(path("/repos/team/project"))
         .respond_with(ok(
             json!({"id":42,"full_name":"team/project","html_url":WEB}),
         ))
-        .mount(&server)
-        .await;
-    Mock::given(path("/repos/team/project/activities/feeds"))
-        .respond_with({
-            let calls = calls.clone();
-            move |_: &Request| {
-                ResponseTemplate::new(if calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                    404
-                } else {
-                    503
-                })
-            }
-        })
-        .mount(&server)
+        .mount(server)
         .await;
     Mock::given(path("/repos/team/project/git/refs"))
         .respond_with(ok(json!([
@@ -162,6 +168,77 @@ async fn codeberg_uses_complete_refs_only_when_activity_is_unavailable() {
             {"ref":"refs/tags/v1","object":{"sha":"tag-object","type":"tag"}},
             {"ref":"refs/notes/review","object":{"sha":"note","type":"commit"}}
         ])))
+        .expect(ref_reads)
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn codeberg_uses_refs_without_confirmed_activity_visibility() {
+    use dev_events_hosted_git_publisher::{
+        domain::{PushObservation, PushState, RepoState},
+        providers::Adapter,
+        reconcile::reconcile,
+    };
+
+    for authenticated in [false, true] {
+        let server = MockServer::start().await;
+        mock_repository_and_refs(&server, 2).await;
+        Mock::given(path("/user"))
+            .respond_with(ok(json!({"is_admin":false})))
+            .expect(u64::from(authenticated))
+            .mount(&server)
+            .await;
+        Mock::given(path("/repos/team/project/activities/feeds"))
+            .respond_with(ok(json!([])))
+            .expect(0)
+            .mount(&server)
+            .await;
+        Mock::given(path("/repos/team/project/pulls"))
+            .respond_with(ok(json!([])))
+            .mount(&server)
+            .await;
+
+        let adapter = codeberg_adapter(&server, authenticated);
+        let repo = adapter.resolve("team/project").await.unwrap();
+        let default = RepoState::default();
+        let refresh = adapter.refresh(&repo, &default).await;
+        let Ok(PushObservation::Refs(refs)) = &refresh.pushes else {
+            panic!("expected a complete ref snapshot: {:?}", refresh.pushes);
+        };
+        assert_eq!(
+            refs,
+            &[
+                ("refs/heads/main".into(), "head".into()),
+                ("refs/tags/v1".into(), "tag-object".into())
+            ]
+            .into()
+        );
+        let prior = reconcile(&default, refresh.observation()).next_state;
+        assert!(matches!(prior.push, Some(PushState::Refs(_))));
+        assert!(matches!(
+            adapter.refresh(&repo, &prior).await.pushes,
+            Ok(PushObservation::Refs(_))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn codeberg_established_refs_survive_optional_feed_failure() {
+    use dev_events_hosted_git_publisher::{
+        domain::{PushObservation, PushState, RepoState},
+        providers::Adapter,
+    };
+
+    let server = MockServer::start().await;
+    mock_repository_and_refs(&server, 1).await;
+    Mock::given(path("/user"))
+        .respond_with(ok(json!({"is_admin":true})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(path("/repos/team/project/activities/feeds"))
+        .respond_with(ResponseTemplate::new(503))
         .expect(1)
         .mount(&server)
         .await;
@@ -170,30 +247,65 @@ async fn codeberg_uses_complete_refs_only_when_activity_is_unavailable() {
         .mount(&server)
         .await;
 
-    let config = include_str!("../../config.example.toml")
-        .replace("kind = \"github\"", "kind = \"codeberg\"")
-        .replace("https://api.github.com/", &server.uri())
-        .replace("github/rest-api-description", "team/project");
-    let config = Config::parse(&config, |_| None).unwrap();
-    let adapter = Codeberg::new(&config.providers[0]).unwrap();
+    let adapter = codeberg_adapter(&server, true);
     let repo = adapter.resolve("team/project").await.unwrap();
-    let default = RepoState::default();
-    let refresh = adapter.refresh(&repo, &default).await;
-    let Ok(PushObservation::Refs(refs)) = &refresh.pushes else {
-        panic!("expected a complete ref snapshot: {:?}", refresh.pushes);
+    let prior = RepoState {
+        push: Some(PushState::Refs(Default::default())),
+        ..RepoState::default()
     };
-    assert_eq!(
-        refs,
-        &[
-            ("refs/heads/main".into(), "head".into()),
-            ("refs/tags/v1".into(), "tag-object".into())
-        ]
-        .into()
-    );
-    let prior = reconcile(&default, refresh.observation()).next_state;
-    assert!(matches!(prior.push, Some(PushState::Refs(_))));
-    let failed = adapter.refresh(&repo, &prior).await;
-    assert!(failed.pushes.is_err());
-    let later = reconcile(&prior, failed.observation()).next_state;
-    assert_eq!(later.push, prior.push);
+    assert!(matches!(
+        adapter.refresh(&repo, &prior).await.pushes,
+        Ok(PushObservation::Refs(_))
+    ));
+}
+
+#[tokio::test]
+async fn codeberg_timeline_permission_failure_only_falls_back_on_the_first_page() {
+    use dev_events_hosted_git_publisher::{domain::RepoState, providers::Adapter};
+
+    let server = MockServer::start().await;
+    mock_repository_and_refs(&server, 3).await;
+    Mock::given(path("/user"))
+        .respond_with(ResponseTemplate::new(403))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(path("/repos/team/project/pulls"))
+        .respond_with(move |_: &Request| {
+            ok(json!([pull(4, "open", false, "b")])).insert_header("x-total-count", "1")
+        })
+        .mount(&server)
+        .await;
+    let stage = Arc::new(AtomicUsize::new(0));
+    let timeline = "/repos/team/project/issues/4/timeline";
+    Mock::given(path(timeline))
+        .and(query_param("page", "2"))
+        .respond_with(ResponseTemplate::new(403))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(path(timeline))
+        .and(query_param("page", "1"))
+        .respond_with({
+            let stage = stage.clone();
+            move |_: &Request| match stage.load(Ordering::SeqCst) {
+                0 => ResponseTemplate::new(403),
+                1 => ResponseTemplate::new(403).insert_header("Retry-After", "3"),
+                _ => ok(json!([{"id":300,"type":"comment","created_at":now()}]))
+                    .insert_header("x-total-count", "2"),
+            }
+        })
+        .mount(&server)
+        .await;
+
+    let adapter = codeberg_adapter(&server, true);
+    let repo = adapter.resolve("team/project").await.unwrap();
+    let mut prior = RepoState::default();
+    prior.pulls.baseline = Some(OffsetDateTime::now_utc() - time::Duration::minutes(1));
+    let pulls = adapter.refresh(&repo, &prior).await.pulls.unwrap();
+    assert_eq!(pulls.snapshot["4"].pr.head.as_deref(), Some("b"));
+    for n in [1, 2] {
+        stage.store(n, Ordering::SeqCst);
+        assert!(adapter.refresh(&repo, &prior).await.pulls.is_err());
+    }
 }

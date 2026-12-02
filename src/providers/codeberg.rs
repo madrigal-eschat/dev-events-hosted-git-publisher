@@ -2,7 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
@@ -12,6 +12,7 @@ use reqwest::{
 };
 use serde::Deserialize;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use tokio::sync::Mutex;
 use url::Url;
 
 use super::{
@@ -35,9 +36,14 @@ const TIMELINE: Pagination = Pagination::Forgejo {
     nullable: true,
 };
 
+const CAPABILITY_TTL: Duration = Duration::from_secs(60);
+
 pub struct Codeberg {
     instance: String,
     http: Http,
+    authenticated: bool,
+    activity_access: Mutex<Option<(Instant, bool)>>,
+    unavailable_feeds: Mutex<BTreeMap<String, Instant>>,
 }
 
 impl Codeberg {
@@ -51,6 +57,9 @@ impl Codeberg {
         Ok(Self {
             instance: config.key.clone(),
             http: Http::new(config.api_base.clone(), headers, Duration::from_secs(15))?,
+            authenticated: config.token.is_some(),
+            activity_access: Mutex::new(None),
+            unavailable_feeds: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -64,7 +73,48 @@ impl Codeberg {
         self.http.endpoint(&segments)
     }
 
+    async fn can_read_activity(&self) -> Result<bool, Error> {
+        if !self.authenticated {
+            return Ok(false);
+        }
+        let mut cached = self.activity_access.lock().await;
+        if let Some((until, admin)) = *cached
+            && Instant::now() < until
+        {
+            return Ok(admin);
+        }
+        let identity = self
+            .http
+            .get::<Identity>(self.http.endpoint(&["user"])?)
+            .await;
+        let admin = match identity {
+            Ok(identity) => identity.is_admin,
+            Err(error) if forbidden(&error) || super::feature_unavailable(&error, true) => false,
+            Err(error) => return Err(error),
+        };
+        *cached = Some((Instant::now() + CAPABILITY_TTL, admin));
+        Ok(admin)
+    }
+
     async fn pushes(&self, repo: &Repo, prior: &RepoState) -> Result<PushObservation, Error> {
+        let established_refs = matches!(prior.push, Some(PushState::Refs(_)));
+        // Ordinary and anonymous views can omit other actors' activity from
+        // successful replies, even on a repository the caller can read.
+        match self.can_read_activity().await {
+            Ok(true) => {}
+            Ok(false) => return self.refs(repo).await,
+            Err(Error::Retryable { .. }) if established_refs => return self.refs(repo).await,
+            Err(error) => return Err(error),
+        }
+        if self
+            .unavailable_feeds
+            .lock()
+            .await
+            .get(&repo.key().id)
+            .is_some_and(|until| Instant::now() < *until)
+        {
+            return self.refs(repo).await;
+        }
         let endpoint = self.endpoint(repo.path(), &["activities", "feeds"])?;
         let history = &prior.push_history;
         let continuing = prior.push == Some(PushState::Native);
@@ -101,9 +151,17 @@ impl Codeberg {
                     gap,
                 }))
             }
-            Err(error) if !read_page && super::feature_unavailable(&error, !continuing) => {
+            Err(error)
+                if !read_page
+                    && (super::feature_unavailable(&error, !continuing) || forbidden(&error)) =>
+            {
+                self.unavailable_feeds
+                    .lock()
+                    .await
+                    .insert(repo.key().id.clone(), Instant::now() + CAPABILITY_TTL);
                 self.refs(repo).await
             }
+            Err(Error::Retryable { .. }) if established_refs => self.refs(repo).await,
             Err(error) => Err(error),
         }
     }
@@ -208,6 +266,9 @@ impl Codeberg {
             } else {
                 Vec::new()
             };
+            let stale = events.last().is_some_and(|action| {
+                action.observed.pr.state != state && pull.updated_at <= action.occurred_at
+            });
             let fresh_creation = baseline.is_some_and(|at| pull.created_at > at);
             if !tracked && fresh_creation && (state != PrState::Open || !events.is_empty()) {
                 events.insert(
@@ -237,9 +298,6 @@ impl Codeberg {
                 && baseline
                     .zip(terminal_at)
                     .is_none_or(|(at, terminal)| terminal <= at);
-            let stale = events.last().is_some_and(|action| {
-                action.observed.pr.state != state && pull.updated_at <= action.occurred_at
-            });
             if !historical_terminal && !stale {
                 observation.snapshot.insert(id, snapshot);
             }
@@ -272,7 +330,12 @@ impl Codeberg {
             .await;
         match pages {
             Ok(pages) => lifecycle(pages.items, id, fields),
-            Err(error) if !read_page && super::feature_unavailable(&error, true) => Ok(Vec::new()),
+            Err(error)
+                if !read_page
+                    && (forbidden(&error) || super::feature_unavailable(&error, true)) =>
+            {
+                Ok(Vec::new())
+            }
             Err(error) => Err(error),
         }
     }
@@ -308,6 +371,23 @@ impl Adapter for Codeberg {
     }
 }
 
+fn forbidden(error: &Error) -> bool {
+    // The transport separately classifies rate-limited 403s as retryable.
+    matches!(
+        error,
+        Error::Permanent {
+            status: Some(StatusCode::FORBIDDEN),
+            ..
+        }
+    )
+}
+
+#[derive(Deserialize)]
+struct Identity {
+    #[serde(default)]
+    is_admin: bool,
+}
+
 #[derive(Deserialize)]
 struct Repository {
     id: u64,
@@ -322,6 +402,7 @@ struct Activity {
     id: u64,
     op_type: String,
     ref_name: Option<String>,
+    content: Option<String>,
     #[serde(with = "time::serde::rfc3339")]
     created: OffsetDateTime,
 }
@@ -338,7 +419,23 @@ fn push_records(mut activities: Vec<Activity>) -> Result<Vec<NativePush>, Error>
         }
         let reference = activity.ref_name.as_deref().unwrap_or("");
         let is_push = match activity.op_type.as_str() {
-            "commit_repo" | "delete_branch" => reference.starts_with("refs/heads/"),
+            "commit_repo" if reference.starts_with("refs/heads/") => {
+                match activity
+                    .content
+                    .as_deref()
+                    .filter(|content| !content.is_empty())
+                {
+                    // A branch push can create both an empty CreateRef action
+                    // and this structured PushCommits action on the same ref.
+                    Some(content) => {
+                        serde_json::from_str::<CommitPush>(content)
+                            .map_err(|_| Error::permanent("malformed Codeberg push activity"))?;
+                        true
+                    }
+                    None => false,
+                }
+            }
+            "delete_branch" => reference.starts_with("refs/heads/"),
             "push_tag" | "delete_tag" => reference.starts_with("refs/tags/"),
             _ => false,
         };
@@ -350,6 +447,13 @@ fn push_records(mut activities: Vec<Activity>) -> Result<Vec<NativePush>, Error>
         }
     }
     Ok(records)
+}
+
+#[derive(Deserialize)]
+struct CommitPush {
+    // The feed prepares this array even if no commits are displayed.
+    #[serde(rename = "Commits")]
+    _commits: Vec<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -493,12 +597,14 @@ mod tests {
             {"id":9,"created":"2026-12-01T00:00:03Z","op_type":"delete_branch","ref_name":"refs/heads/old"},
             {"id":3,"created":"2026-12-01T00:00:03Z","op_type":"push_tag","ref_name":"refs/tags/v1"},
             {"id":2,"created":"2026-12-01T00:00:01Z","op_type":"comment_pull","ref_name":""},
-            {"id":1,"created":"2026-12-01T00:00:01Z","op_type":"commit_repo","ref_name":"refs/heads/main"}
+            {"id":1,"created":"2026-12-01T00:00:01Z","op_type":"commit_repo","ref_name":"refs/heads/main","content":"{\"HeadCommit\":{\"Sha1\":\"abc\"},\"Commits\":[]}"},
+            {"id":7,"created":"2026-12-01T00:00:01Z","op_type":"commit_repo","ref_name":"refs/heads/main","content":""},
+            {"id":10,"created":"2026-12-01T00:00:04Z","op_type":"delete_tag","ref_name":"refs/tags/v1","content":"{\"Commits\":[],\"HeadCommit\":null}"}
         ])).unwrap();
         let pushes = push_records(events).unwrap();
         assert_eq!(
             pushes.into_iter().map(|event| event.id).collect::<Vec<_>>(),
-            ["1", "3", "9"]
+            ["1", "3", "9", "10"]
         );
     }
 
