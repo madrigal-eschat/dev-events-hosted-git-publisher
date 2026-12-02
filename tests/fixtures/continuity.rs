@@ -74,7 +74,11 @@ impl Fixture {
         let stage = Arc::new(AtomicUsize::new(0));
         let limited = Arc::new(AtomicUsize::new(0));
         let transient = Arc::new(AtomicUsize::new(0));
-        Mock::given(path(push)).respond_with({
+        let mut push_request = Mock::given(path(push));
+        if provider == "gitlab" {
+            push_request = push_request.and(header("private-token", "fixture-token"));
+        }
+        push_request.respond_with({
             let stage = stage.clone();
             let limited = limited.clone();
             let transient = transient.clone();
@@ -88,9 +92,11 @@ impl Fixture {
                 }
                 if s == 9 {
                     limited.fetch_add(1, Ordering::SeqCst);
-                    return ResponseTemplate::new(429).insert_header("Retry-After", "30");
+                    return ResponseTemplate::new(429)
+                        .insert_header("Retry-After", "30")
+                        .set_delay(Duration::from_secs(2));
                 }
-                if provider == "github" && s >= 3 {
+                if matches!(provider.as_str(), "github" | "gitlab") && matches!(s, 3 | 4) {
                     return ResponseTemplate::new(405);
                 }
                 let old = match provider.as_str() {
@@ -365,12 +371,12 @@ async fn all_providers_and_two_github_instances_poll_independently() {
 
     let failing = &fixtures[0].3;
     let healthy = &fixtures[1].3;
+    let prior = state(&database, "github", "east").unwrap();
     failing.set(9);
     until("rate-limited response", || {
         (failing.limited.load(Ordering::SeqCst) > 0).then_some(())
     })
     .await;
-    let prior = state(&database, "github", "east").unwrap();
     healthy.set(2);
     let event = subscriber.receive().await;
     assert_eq!(event["subject"], healthy.subject);
@@ -386,42 +392,58 @@ async fn all_providers_and_two_github_instances_poll_independently() {
 }
 
 #[tokio::test]
-async fn confirmed_restriction_switches_to_a_silent_refs_baseline() {
+async fn github_restriction_switches_to_a_silent_refs_baseline() {
+    confirmed_restriction("github", BRANCHES, "sha").await;
+}
+
+#[tokio::test]
+async fn gitlab_restriction_switches_to_a_silent_refs_baseline() {
+    confirmed_restriction("gitlab", "/projects/42/repository/branches", "id").await;
+}
+
+async fn confirmed_restriction(kind: &str, branches: &'static str, commit_field: &'static str) {
     let directory = tempdir().unwrap();
     let (_broker, port) = mqtt_broker(&directory).await;
     let mut subscriber = Subscriber::connect(port, TOPIC).await;
-    let fixture = Fixture::new("github", "fallback.example").await;
-    Mock::given(path(BRANCHES))
+    let fixture = Fixture::new(kind, "fallback.example").await;
+    Mock::given(path(branches))
         .respond_with({
             let stage = fixture.stage.clone();
             move |_: &Request| {
                 ok(json!([{
-                    "name":"main","commit":{"sha":format!("head-{}", stage.load(Ordering::SeqCst))}
+                    "name":"main","commit":{commit_field:format!("head-{}", stage.load(Ordering::SeqCst))}
                 }]))
             }
         })
         .mount(&fixture.server)
         .await;
+    if kind == "gitlab" {
+        Mock::given(path("/projects/42/repository/tags"))
+            .and(header("private-token", "fixture-token"))
+            .respond_with(ok(json!([])))
+            .mount(&fixture.server)
+            .await;
+    }
     let config = directory.path().join("publisher.toml");
     let database = directory.path().join("publisher.sqlite");
-    write_config(&config, &database, port, &fixture.config("github", "test"));
+    write_config(&config, &database, port, &fixture.config(kind, "test"));
     let mut publisher = Process::spawn(&mut command(&config));
-    baseline(&database, "github", "test", "native").await;
-    let initial = state(&database, "github", "test").unwrap();
+    baseline(&database, kind, "test", "native").await;
+    let initial = state(&database, kind, "test").unwrap();
     fixture.set(8);
     until("transient failure response", || {
         (fixture.transient.load(Ordering::SeqCst) > 0).then_some(())
     })
     .await;
     subscriber.expect_quiet(Duration::from_millis(250)).await;
-    let current = state(&database, "github", "test").unwrap();
+    let current = state(&database, kind, "test").unwrap();
     assert_eq!(current["push"], "native");
     assert_eq!(current["push_history"], initial["push_history"]);
 
     fixture.set(3);
-    baseline(&database, "github", "test", "refs").await;
+    baseline(&database, kind, "test", "refs").await;
     assert_eq!(
-        state(&database, "github", "test").unwrap()["push"]["refs"]["refs/heads/main"],
+        state(&database, kind, "test").unwrap()["push"]["refs"]["refs/heads/main"],
         "head-3"
     );
     subscriber.expect_quiet(Duration::from_millis(250)).await;
@@ -498,6 +520,18 @@ async fn broker_and_publisher_restart_preserve_pending_bytes_and_catch_up() {
         (remaining == 0).then_some(())
     })
     .await;
+    for (provider, instance) in [("github", "test"), ("bitbucket", "snapshot")] {
+        let first_complete =
+            state(&database, provider, instance).unwrap()["pulls"]["last_complete_at"].clone();
+        until(
+            "another completed overlapping refresh after restart",
+            || {
+                let current = state(&database, provider, instance)?;
+                (current["pulls"]["last_complete_at"] != first_complete).then_some(())
+            },
+        )
+        .await;
+    }
     validate_contract(&events);
     subscriber.expect_quiet(Duration::from_millis(1400)).await;
     publisher.terminate().await;
