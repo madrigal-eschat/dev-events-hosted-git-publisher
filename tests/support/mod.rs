@@ -27,6 +27,23 @@ impl Process {
         )
     }
 
+    #[allow(dead_code)]
+    pub async fn output_on_exit(mut self) -> std::process::Output {
+        timeout(DEADLINE, async {
+            while self.0.try_wait().unwrap().is_none() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("process did not exit");
+        let stderr = std::io::read_to_string(self.0.stderr.take().unwrap()).unwrap();
+        std::process::Output {
+            status: self.0.wait().unwrap(),
+            stdout: Vec::new(),
+            stderr: stderr.into_bytes(),
+        }
+    }
+
     pub async fn terminate(&mut self) {
         let status = Command::new("kill")
             .args(["-TERM", &self.0.id().to_string()])
@@ -60,6 +77,10 @@ pub async fn mqtt_broker(directory: &TempDir) -> (Process, u16) {
         .local_addr()
         .unwrap()
         .port();
+    (start_broker(directory, port).await, port)
+}
+
+pub async fn start_broker(directory: &TempDir, port: u16) -> Process {
     let config = directory.path().join("mosquitto.conf");
     std::fs::write(
         &config,
@@ -83,7 +104,7 @@ pub async fn mqtt_broker(directory: &TempDir) -> (Process, u16) {
     })
     .await
     .expect("Mosquitto did not start");
-    (broker, port)
+    broker
 }
 
 pub struct Subscriber {
@@ -128,13 +149,24 @@ impl Subscriber {
         assert!(message.is_err(), "unexpected MQTT event: {message:?}");
     }
 
+    #[allow(dead_code)]
+    pub async fn receive_bytes(&mut self) -> Vec<u8> {
+        timeout(DEADLINE, self.next_bytes())
+            .await
+            .expect("no MQTT event received")
+    }
+
     async fn next(&mut self) -> Value {
+        serde_json::from_slice(&self.next_bytes().await).unwrap()
+    }
+
+    async fn next_bytes(&mut self) -> Vec<u8> {
         loop {
             if let Event::Incoming(Packet::Publish(message)) = self.events.poll().await.unwrap() {
                 assert_eq!(message.topic, self.topic);
                 assert_eq!(message.qos, QoS::AtLeastOnce);
                 assert!(!message.retain);
-                return serde_json::from_slice(&message.payload).unwrap();
+                return message.payload.to_vec();
             }
         }
     }

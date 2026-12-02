@@ -345,6 +345,30 @@ async fn github_webhooks_wake_and_coalesce_while_polling() {
     let server = MockServer::start().await;
     github_fixture(&server, Arc::new(AtomicUsize::new(0))).await;
 
+    let other_server = MockServer::start().await;
+    let other_polls = Arc::new(AtomicUsize::new(0));
+    Mock::given(path("/repos/alias/project"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 42, "full_name": "upstream/project",
+            "html_url": "https://other.example/upstream/project"
+        })))
+        .mount(&other_server)
+        .await;
+    Mock::given(path("/repos/upstream/project/activity"))
+        .respond_with({
+            let other_polls = other_polls.clone();
+            move |_: &Request| {
+                other_polls.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(json!([]))
+            }
+        })
+        .mount(&other_server)
+        .await;
+    Mock::given(path("/repos/upstream/project/pulls"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&other_server)
+        .await;
+
     let polls = Arc::new(AtomicUsize::new(0));
     let observed = polls.clone();
     // Replace the activity route so we can delay the initial poll and count
@@ -397,8 +421,17 @@ token_env = "GITHUB_E2E_TOKEN"
 webhook_secret_env = "GITHUB_E2E_SECRET"
 [[providers.repositories]]
 path = "alias/project"
+[[providers]]
+key = "other"
+kind = "github"
+api_base = "{}/"
+poll_interval_seconds = 60
+webhook_secret_env = "GITHUB_E2E_SECRET"
+[[providers.repositories]]
+path = "alias/project"
 "#,
-            server.uri()
+            server.uri(),
+            other_server.uri()
         ),
     )
     .unwrap();
@@ -464,6 +497,7 @@ path = "alias/project"
     assert_eq!(event["type"], "devevents.vcs.pushed");
     validate_contract(&[event]);
     assert_eq!(polls.load(Ordering::SeqCst), 2);
+    assert_eq!(other_polls.load(Ordering::SeqCst), 1);
 
     assert_eq!(
         send("test", "push", "sha256=bad", body)
@@ -514,5 +548,9 @@ path = "alias/project"
     })
     .await
     .expect("ordinary polling should still run without webhooks");
+    assert_eq!(other_polls.load(Ordering::SeqCst), 1);
     publisher.terminate().await;
 }
+
+#[path = "fixtures/continuity.rs"]
+mod continuity;

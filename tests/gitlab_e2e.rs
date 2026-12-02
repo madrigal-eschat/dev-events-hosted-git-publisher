@@ -26,6 +26,7 @@ const OLD: &str = "2020-01-01T00:00:00Z";
 async fn gitlab_polling() {
     let server = MockServer::start().await;
     let stage = Arc::new(AtomicUsize::new(0));
+    let failed_pages = Arc::new(AtomicUsize::new(0));
     Mock::given(path("/projects/group%2Fsub%2Fproject"))
         .and(header("private-token", "fixture-token"))
         .respond_with(ok(json!({"id":42,"web_url":WEB})))
@@ -43,10 +44,14 @@ async fn gitlab_polling() {
         .and(query_param("action", "pushed"))
         .respond_with({
             let stage = stage.clone();
+            let failed_pages = failed_pages.clone();
             move |_: &Request| {
                 let anchor = json!({"id":1,"created_at": OLD,"push_data":{"action":"removed","ref_type":"branch"}});
                 match stage.load(Ordering::SeqCst) {
-                    2 => ResponseTemplate::new(500),
+                    2 => {
+                        failed_pages.fetch_add(1, Ordering::SeqCst);
+                        ResponseTemplate::new(500)
+                    }
                     3 => ok(json!([anchor, {
                         "id": 0, "created_at": "2019-12-31T23:59:00Z",
                         "push_data": {"action":"created","ref_type":"branch"}
@@ -151,14 +156,30 @@ path = "group/sub/project"
     stage.store(1, Ordering::SeqCst);
     let mut events = vec![subscriber.receive().await];
     assert_eq!(events[0]["type"], "devevents.vcs.pullrequest.opened");
+    let read_history = || {
+        let connection = rusqlite::Connection::open_with_flags(
+            &database,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let state: String = connection
+            .query_row("SELECT state_json FROM repo_state", [], |row| row.get(0))
+            .unwrap();
+        serde_json::from_str::<Value>(&state).unwrap()["push_history"].clone()
+    };
+    let baseline_history = read_history();
+    assert_eq!(baseline_history["anchor"], "1");
     stage.store(2, Ordering::SeqCst);
     for _ in 0..3 {
         events.push(subscriber.receive().await);
     }
     subscriber.expect_quiet(Duration::from_millis(1200)).await;
+    assert!(failed_pages.load(Ordering::SeqCst) > 0);
+    assert_eq!(read_history(), baseline_history);
     stage.store(3, Ordering::SeqCst);
     events.push(subscriber.receive().await);
     assert_eq!(events.last().unwrap()["type"], "devevents.vcs.pushed");
+    assert_eq!(read_history()["anchor"], "2");
     let types: BTreeSet<_> = events
         .iter()
         .map(|event| event["type"].as_str().unwrap())
