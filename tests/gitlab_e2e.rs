@@ -60,8 +60,12 @@ async fn gitlab_polling() {
         .and(query_param("scope", "all"))
         .respond_with({
             let stage = stage.clone();
-            move |_: &Request| {
+            move |request: &Request| {
                 let s = stage.load(Ordering::SeqCst);
+                let all = request
+                    .url
+                    .query_pairs()
+                    .any(|(key, value)| key == "state" && value == "all");
                 let mut pulls = vec![
                     pull(1, "opened", if s >= 2 { "b" } else { "a" }),
                     pull(3, if s >= 2 { "closed" } else { "opened" }, "a"),
@@ -69,6 +73,13 @@ async fn gitlab_polling() {
                 if s >= 1 {
                     pulls.push(pull(2, if s >= 2 { "merged" } else { "opened" }, "a"));
                 }
+                pulls.retain(|pull| {
+                    if all {
+                        pull["iid"] != 1
+                    } else {
+                        pull["state"] == "opened"
+                    }
+                });
                 ok(json!(pulls))
             }
         })
@@ -169,5 +180,95 @@ fn now() -> String {
 fn pull(iid: u64, state: &str, sha: &str) -> Value {
     json!({"iid":iid,"state":state,"sha":sha,"source_project_id":42,"target_project_id":42,
         "source_branch":"feature","target_branch":"main","web_url":format!("{WEB}/-/merge_requests/{iid}"),
-        "created_at":if iid == 2 {now()} else {OLD.into()},"updated_at":now()})
+        "created_at":if iid == 2 {now()} else {OLD.into()},"updated_at":if iid == 1 {OLD.into()} else {now()}})
+}
+
+async fn refresh_lifecycle(token: bool) -> Vec<dev_events_hosted_git_publisher::domain::EventKind> {
+    use dev_events_hosted_git_publisher::{
+        config::Config,
+        domain::RepoState,
+        providers::{Adapter, gitlab::Gitlab},
+        reconcile::reconcile,
+    };
+    let server = MockServer::start().await;
+    let baseline = OffsetDateTime::now_utc() - time::Duration::minutes(1);
+    let created = (baseline + time::Duration::seconds(1))
+        .format(&Rfc3339)
+        .unwrap();
+    let closed = (baseline + time::Duration::seconds(2))
+        .format(&Rfc3339)
+        .unwrap();
+    let reopened = (baseline + time::Duration::seconds(3))
+        .format(&Rfc3339)
+        .unwrap();
+    let mut item = pull(4, if token { "opened" } else { "closed" }, "head");
+    item["created_at"] = json!(if token { created.as_str() } else { OLD });
+    item["closed_at"] = json!(&closed);
+    Mock::given(path("/projects/group%2Fsub%2Fproject"))
+        .respond_with(ok(json!({"id":42,"web_url":WEB})))
+        .mount(&server)
+        .await;
+    Mock::given(path("/projects/42/events"))
+        .respond_with(ok(json!([])))
+        .mount(&server)
+        .await;
+    Mock::given(path("/projects/42/merge_requests"))
+        .and(query_param("state", "all"))
+        .respond_with(ok(json!([item.clone()])))
+        .mount(&server)
+        .await;
+    Mock::given(path("/projects/42/merge_requests"))
+        .and(query_param("state", "opened"))
+        .respond_with(ok(if token { json!([item]) } else { json!([]) }))
+        .mount(&server)
+        .await;
+    Mock::given(path("/projects/42/merge_requests/4/resource_state_events"))
+        .respond_with(if token {
+            ok(json!([
+                {"id":13,"state":"closed","created_at":closed},
+                {"id":14,"state":"reopened","created_at":reopened}
+            ]))
+        } else {
+            ResponseTemplate::new(401)
+        })
+        .expect(usize::from(token) as u64)
+        .mount(&server)
+        .await;
+
+    let config = include_str!("../config.example.toml")
+        .replace("kind = \"github\"", "kind = \"gitlab\"")
+        .replace("https://api.github.com/", &server.uri())
+        .replace("github/rest-api-description", "group/sub/project");
+    let config = if token {
+        config.replace("# token_env", "token_env")
+    } else {
+        config
+    };
+    let config = Config::parse(&config, |_| Some("fixture-token".into())).unwrap();
+    let gitlab = Gitlab::new(&config.providers[0]).unwrap();
+    let repo = gitlab.resolve("group/sub/project").await.unwrap();
+    let mut prior = RepoState::default();
+    prior.pulls.baseline = Some(baseline);
+    let refresh = gitlab.refresh(&repo, &prior).await;
+    assert!(refresh.pulls.is_ok(), "{:?}", refresh.pulls);
+    reconcile(&prior, refresh.observation())
+        .events
+        .into_iter()
+        .map(|event| event.kind)
+        .collect()
+}
+
+#[tokio::test]
+async fn gitlab_recovers_open_close_reopen_between_refreshes() {
+    use dev_events_hosted_git_publisher::domain::EventKind;
+    assert_eq!(
+        refresh_lifecycle(true).await,
+        [EventKind::Opened, EventKind::Closed, EventKind::Opened]
+    );
+}
+
+#[tokio::test]
+async fn gitlab_tokenless_closed_at_recovers_close_without_requiring_history() {
+    use dev_events_hosted_git_publisher::domain::EventKind;
+    assert_eq!(refresh_lifecycle(false).await, [EventKind::Closed]);
 }

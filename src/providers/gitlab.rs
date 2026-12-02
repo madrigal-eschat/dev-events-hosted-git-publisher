@@ -29,6 +29,7 @@ use crate::{
 pub struct Gitlab {
     instance: String,
     http: Http,
+    authenticated: bool,
 }
 
 impl Gitlab {
@@ -43,6 +44,7 @@ impl Gitlab {
         }
         Ok(Self {
             instance: config.key.clone(),
+            authenticated: config.token.is_some(),
             http: Http::new(config.api_base.clone(), headers, Duration::from_secs(15))?,
         })
     }
@@ -170,31 +172,30 @@ impl Gitlab {
     async fn pulls(&self, repo: &Repo, prior: &RepoState) -> Result<PullObservation, Error> {
         let baseline = prior.pulls.baseline;
         let since = super::pull_cutoff(prior);
-        let mut endpoint = self.endpoint(repo.path(), &["merge_requests"])?;
-        endpoint
-            .query_pairs_mut()
-            .append_pair("scope", "all")
-            .append_pair("state", if baseline.is_none() { "opened" } else { "all" })
-            .append_pair("order_by", "updated_at")
-            .append_pair("sort", "desc");
-        if let Some(since) = since {
-            endpoint.query_pairs_mut().append_pair(
-                "updated_after",
-                &since
-                    .format(&Rfc3339)
-                    .map_err(|_| Error::permanent("invalid GitLab update cutoff"))?,
-            );
-        }
+        let pulls = if let Some(since) = since {
+            // Refresh every open head. GitLab can replace the latest diff
+            // without updating the merge request's updated_at.
+            let (open, recent) = tokio::try_join!(
+                self.merge_requests(repo, "opened", None),
+                self.merge_requests(repo, "all", Some(since)),
+            )?;
+            let mut pulls = open;
+            for (iid, pull) in recent {
+                if pulls
+                    .get(&iid)
+                    .is_none_or(|open| pull.updated_at >= open.updated_at)
+                {
+                    pulls.insert(iid, pull);
+                }
+            }
+            pulls
+        } else {
+            self.merge_requests(repo, "opened", None).await?
+        };
         let mut result = PullObservation::default();
         let mut urls = BTreeMap::new();
-        let mut seen = BTreeSet::new();
-        for pull in self.all::<MergeRequest>(endpoint).await? {
+        for pull in pulls.into_values() {
             let id = pull.iid.to_string();
-            if !seen.insert(pull.iid) {
-                return Err(Error::permanent(
-                    "GitLab merge request moved during pagination",
-                ));
-            }
             let tracked = prior.pulls.requests.contains_key(&id);
             if baseline.is_some_and(|at| !tracked && pull.updated_at <= at) {
                 continue;
@@ -210,7 +211,10 @@ impl Gitlab {
                     .await?,
                 target_branch: pull.target_branch,
             };
-            let mut transitions = if let Some(baseline) = baseline {
+            let mut transitions = if let Some(baseline) = baseline
+                && self.authenticated
+                && since.is_none_or(|at| pull.updated_at >= at)
+            {
                 self.transitions(repo, &id, baseline, pull.created_at, &fields)
                     .await?
             } else {
@@ -219,7 +223,7 @@ impl Gitlab {
             let fresh_creation = baseline.is_some_and(|at| pull.created_at > at);
             if fresh_creation
                 && !tracked
-                && state != PrState::Open
+                && (state != PrState::Open || !transitions.is_empty())
                 && !transitions
                     .iter()
                     .any(|event| event.action == PrAction::Opened)
@@ -241,14 +245,19 @@ impl Gitlab {
                     && pull.updated_at <= event.occurred_at
                     && state != PrState::Merged
             });
+            let terminal_at = match state {
+                PrState::Open => None,
+                PrState::Closed => pull.closed_at,
+                PrState::Merged => pull.merged_at,
+            };
             let historical_terminal = !tracked
                 && baseline.is_some()
                 && !fresh_creation
                 && state != PrState::Open
                 && transitions.is_empty()
                 && baseline
-                    .zip(pull.merged_at)
-                    .is_none_or(|(at, merged)| merged <= at);
+                    .zip(terminal_at)
+                    .is_none_or(|(at, terminal)| terminal <= at);
             if !stale && !historical_terminal {
                 result.snapshot.insert(
                     id,
@@ -265,6 +274,38 @@ impl Gitlab {
             result.transitions.extend(transitions);
         }
         Ok(result)
+    }
+
+    async fn merge_requests(
+        &self,
+        repo: &Repo,
+        state: &str,
+        since: Option<OffsetDateTime>,
+    ) -> Result<BTreeMap<u64, MergeRequest>, Error> {
+        let mut endpoint = self.endpoint(repo.path(), &["merge_requests"])?;
+        endpoint
+            .query_pairs_mut()
+            .append_pair("scope", "all")
+            .append_pair("state", state)
+            .append_pair("order_by", "updated_at")
+            .append_pair("sort", "desc");
+        if let Some(since) = since {
+            endpoint.query_pairs_mut().append_pair(
+                "updated_after",
+                &since
+                    .format(&Rfc3339)
+                    .map_err(|_| Error::permanent("invalid GitLab update cutoff"))?,
+            );
+        }
+        let mut pulls = BTreeMap::new();
+        for pull in self.all::<MergeRequest>(endpoint).await? {
+            if pulls.insert(pull.iid, pull).is_some() {
+                return Err(Error::permanent(
+                    "GitLab merge request moved during pagination",
+                ));
+            }
+        }
+        Ok(pulls)
     }
 
     async fn transitions(
@@ -403,6 +444,8 @@ struct MergeRequest {
     updated_at: OffsetDateTime,
     #[serde(default, with = "time::serde::rfc3339::option")]
     merged_at: Option<OffsetDateTime>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    closed_at: Option<OffsetDateTime>,
 }
 
 impl MergeRequest {
