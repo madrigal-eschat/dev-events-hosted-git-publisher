@@ -185,10 +185,7 @@ fn pull(iid: u64, state: &str, sha: &str) -> Value {
 
 async fn refresh_lifecycle(token: bool) -> Vec<dev_events_hosted_git_publisher::domain::EventKind> {
     use dev_events_hosted_git_publisher::{
-        config::Config,
-        domain::RepoState,
-        providers::{Adapter, gitlab::Gitlab},
-        reconcile::reconcile,
+        domain::RepoState, providers::Adapter, reconcile::reconcile,
     };
     let server = MockServer::start().await;
     let baseline = OffsetDateTime::now_utc() - time::Duration::minutes(1);
@@ -235,17 +232,7 @@ async fn refresh_lifecycle(token: bool) -> Vec<dev_events_hosted_git_publisher::
         .mount(&server)
         .await;
 
-    let config = include_str!("../config.example.toml")
-        .replace("kind = \"github\"", "kind = \"gitlab\"")
-        .replace("https://api.github.com/", &server.uri())
-        .replace("github/rest-api-description", "group/sub/project");
-    let config = if token {
-        config.replace("# token_env", "token_env")
-    } else {
-        config
-    };
-    let config = Config::parse(&config, |_| Some("fixture-token".into())).unwrap();
-    let gitlab = Gitlab::new(&config.providers[0]).unwrap();
+    let gitlab = gitlab_adapter(&server, token);
     let repo = gitlab.resolve("group/sub/project").await.unwrap();
     let mut prior = RepoState::default();
     prior.pulls.baseline = Some(baseline);
@@ -271,4 +258,71 @@ async fn gitlab_recovers_open_close_reopen_between_refreshes() {
 async fn gitlab_tokenless_closed_at_recovers_close_without_requiring_history() {
     use dev_events_hosted_git_publisher::domain::EventKind;
     assert_eq!(refresh_lifecycle(false).await, [EventKind::Closed]);
+}
+
+fn gitlab_adapter(
+    server: &MockServer,
+    token: bool,
+) -> dev_events_hosted_git_publisher::providers::gitlab::Gitlab {
+    use dev_events_hosted_git_publisher::{config::Config, providers::gitlab::Gitlab};
+    let config = include_str!("../config.example.toml")
+        .replace("kind = \"github\"", "kind = \"gitlab\"")
+        .replace("https://api.github.com/", &server.uri())
+        .replace("github/rest-api-description", "group/sub/project");
+    let config = if token {
+        config.replace("# token_env", "token_env")
+    } else {
+        config
+    };
+    let config = Config::parse(&config, |_| Some("fixture-token".into())).unwrap();
+    Gitlab::new(&config.providers[0]).unwrap()
+}
+
+#[tokio::test]
+async fn gitlab_prefers_open_head_but_keeps_terminal_state_on_timestamp_ties() {
+    use dev_events_hosted_git_publisher::{
+        domain::{PrState, RepoState},
+        providers::Adapter,
+    };
+    let server = MockServer::start().await;
+    let baseline = OffsetDateTime::now_utc() - time::Duration::minutes(1);
+    let timestamp = now();
+    let make = |iid, state, head| {
+        let mut item = pull(iid, state, head);
+        item["updated_at"] = json!(&timestamp);
+        item["created_at"] = json!(&timestamp);
+        item
+    };
+    Mock::given(path("/projects/group%2Fsub%2Fproject"))
+        .respond_with(ok(json!({"id":42,"web_url":WEB})))
+        .mount(&server)
+        .await;
+    Mock::given(path("/projects/42/events"))
+        .respond_with(ok(json!([])))
+        .mount(&server)
+        .await;
+    Mock::given(path("/projects/42/merge_requests"))
+        .and(query_param("state", "all"))
+        .respond_with(ok(json!([
+            make(4, "opened", "stale"),
+            make(5, "closed", "final")
+        ])))
+        .mount(&server)
+        .await;
+    Mock::given(path("/projects/42/merge_requests"))
+        .and(query_param("state", "opened"))
+        .respond_with(ok(json!([
+            make(4, "opened", "current"),
+            make(5, "opened", "stale")
+        ])))
+        .mount(&server)
+        .await;
+
+    let gitlab = gitlab_adapter(&server, false);
+    let repo = gitlab.resolve("group/sub/project").await.unwrap();
+    let mut prior = RepoState::default();
+    prior.pulls.baseline = Some(baseline);
+    let snapshots = gitlab.refresh(&repo, &prior).await.pulls.unwrap().snapshot;
+    assert_eq!(snapshots["4"].pr.head.as_deref(), Some("current"));
+    assert_eq!(snapshots["5"].pr.state, PrState::Closed);
 }

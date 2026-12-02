@@ -184,10 +184,11 @@ impl Gitlab {
             )?;
             let mut pulls = open;
             for (iid, pull) in recent {
-                if pulls
-                    .get(&iid)
-                    .is_none_or(|open| pull.updated_at >= open.updated_at)
-                {
+                if pulls.get(&iid).is_none_or(|open| {
+                    pull.updated_at > open.updated_at
+                        || (pull.updated_at == open.updated_at
+                            && matches!(pull.state.as_str(), "closed" | "merged"))
+                }) {
                     pulls.insert(iid, pull);
                 }
             }
@@ -223,6 +224,11 @@ impl Gitlab {
             } else {
                 Vec::new()
             };
+            let stale = transitions.last().is_some_and(|event| {
+                event.observed.pr.state != state
+                    && pull.updated_at <= event.occurred_at
+                    && state != PrState::Merged
+            });
             let fresh_creation = baseline.is_some_and(|at| pull.created_at > at);
             if fresh_creation
                 && !tracked
@@ -243,11 +249,6 @@ impl Gitlab {
                     ),
                 );
             }
-            let stale = transitions.last().is_some_and(|event| {
-                event.observed.pr.state != state
-                    && pull.updated_at <= event.occurred_at
-                    && state != PrState::Merged
-            });
             let terminal_at = match state {
                 PrState::Open => None,
                 PrState::Closed => pull.closed_at,
