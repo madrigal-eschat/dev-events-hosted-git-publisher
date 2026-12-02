@@ -17,7 +17,7 @@ use crate::{
     domain::{Provider, RepoKey},
     events::{CloudEvent, InvalidRepositoryUrl},
     outbox,
-    providers::{Adapter, Refresh, Repo, github::Github, http},
+    providers::{Adapter, Refresh, Repo, github::Github, gitlab::Gitlab, http},
     reconcile::reconcile,
     store::{NewOutboxRow, Store, StoreError, StoredRepo},
 };
@@ -97,6 +97,12 @@ pub async fn start(config: Config, shutdown: CancellationToken) -> Result<Runnin
         let adapter: Arc<dyn Adapter> = match provider.kind {
             Provider::Github => {
                 Arc::new(Github::new(&provider).map_err(|source| Error::Provider {
+                    instance: provider.key.clone(),
+                    source,
+                })?)
+            }
+            Provider::Gitlab => {
+                Arc::new(Gitlab::new(&provider).map_err(|source| Error::Provider {
                     instance: provider.key.clone(),
                     source,
                 })?)

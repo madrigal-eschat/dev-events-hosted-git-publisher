@@ -140,20 +140,22 @@ impl Subscriber {
     }
 }
 
-pub async fn wait_for_baseline(path: &Path) {
+pub async fn wait_for_baseline(path: &Path, provider: &str, repo: &str, strategy: &str) {
     timeout(DEADLINE, async {
         loop {
             let state = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
                 .and_then(|db| db.query_row(
-                    "SELECT state_json FROM repo_state WHERE provider='github' AND instance='test' AND repo_id='42'",
-                    [],
+                    "SELECT state_json FROM repo_state WHERE provider=?1 AND instance='test' AND repo_id=?2",
+                    [provider, repo],
                     |row| row.get::<_, String>(0),
                 ));
             if let Ok(state) = state {
                 let state: Value = serde_json::from_str(&state).unwrap();
-                assert_eq!(state["push"], "native");
-                assert!(!state["pulls"]["baseline"].is_null());
-                return;
+                let push = state["push"].as_str().unwrap_or("refs");
+                if !state["push"].is_null() && !state["pulls"]["baseline"].is_null() {
+                    assert_eq!(push, strategy);
+                    return;
+                }
             }
             sleep(Duration::from_millis(20)).await;
         }

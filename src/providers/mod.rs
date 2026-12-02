@@ -1,4 +1,5 @@
 pub mod github;
+pub mod gitlab;
 pub mod http;
 
 #[cfg(test)]
@@ -92,4 +93,57 @@ pub trait Adapter: Send + Sync {
     fn verify_hook(&self, _headers: &HeaderMap, _raw: &[u8]) -> Result<String, HookError> {
         Err(HookError::Unavailable)
     }
+}
+
+fn pull_cutoff(prior: &RepoState) -> Option<OffsetDateTime> {
+    prior
+        .pulls
+        .last_complete_at
+        .or(prior.pulls.baseline)
+        .and_then(|at| at.checked_sub(time::Duration::minutes(5)))
+}
+
+fn lifecycle_transition(
+    id: String,
+    number: &str,
+    occurred_at: OffsetDateTime,
+    action: crate::domain::PrAction,
+    state: crate::domain::PrState,
+    fields: &crate::domain::PrFields,
+) -> crate::domain::PrTransition {
+    use crate::domain::{ObservedPr, Pr, PrTransition};
+    PrTransition {
+        id,
+        pr_id: number.to_owned(),
+        occurred_at,
+        action,
+        observed: ObservedPr {
+            pr: Pr {
+                state,
+                head: None,
+                fields: fields.clone(),
+            },
+            revision: None,
+        },
+    }
+}
+
+fn ref_snapshot(
+    entries: impl IntoIterator<Item = (String, String)>,
+) -> Result<std::collections::BTreeMap<String, String>, http::Error> {
+    let mut refs = std::collections::BTreeMap::new();
+    for (name, sha) in entries {
+        if name.ends_with('/') || sha.is_empty() {
+            return Err(http::Error::permanent("malformed repository ref"));
+        }
+        if refs
+            .insert(name, sha.clone())
+            .is_some_and(|previous| previous != sha)
+        {
+            return Err(http::Error::permanent(
+                "repository ref changed during pagination",
+            ));
+        }
+    }
+    Ok(refs)
 }

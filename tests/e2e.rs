@@ -71,7 +71,7 @@ path = "alias/project"
             .env("GITHUB_E2E_TOKEN", "example-token"),
     );
 
-    wait_for_baseline(&database).await;
+    wait_for_baseline(&database, "github", "42", "native").await;
     subscriber.expect_quiet(Duration::from_millis(1200)).await;
 
     stage.store(1, Ordering::SeqCst);
