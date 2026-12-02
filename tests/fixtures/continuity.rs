@@ -91,7 +91,7 @@ impl Fixture {
                 let s = stage.load(Ordering::SeqCst);
                 if s == 8 {
                     transient.fetch_add(1, Ordering::SeqCst);
-                    return ResponseTemplate::new(503);
+                    return ResponseTemplate::new(503).set_delay(Duration::from_secs(1));
                 }
                 if s == 9 {
                     limited.fetch_add(1, Ordering::SeqCst);
@@ -397,10 +397,10 @@ async fn all_providers_and_two_github_instances_poll_independently() {
         state(&database, "github", "east").unwrap()["push_history"],
         prior["push_history"]
     );
-    assert_eq!(failing.limited.load(Ordering::SeqCst), 1);
     events.push(event);
     validate_contract(&events);
     subscriber.expect_quiet(Duration::from_millis(1200)).await;
+    assert_eq!(failing.limited.load(Ordering::SeqCst), 1);
     publisher.terminate().await;
 }
 
@@ -448,8 +448,14 @@ async fn confirmed_restriction(kind: &str, branches: &'static str, commit_field:
         (fixture.transient.load(Ordering::SeqCst) > 0).then_some(())
     })
     .await;
+    let transient_in_progress = state(&database, kind, "test").unwrap();
+    let current = until("transient failure refresh to finish", || {
+        let current = state(&database, kind, "test")?;
+        (current["pulls"]["last_complete_at"] != transient_in_progress["pulls"]["last_complete_at"])
+            .then_some(current)
+    })
+    .await;
     subscriber.expect_quiet(Duration::from_millis(250)).await;
-    let current = state(&database, kind, "test").unwrap();
     assert_eq!(current["push"], "native");
     assert_eq!(current["push_history"], initial["push_history"]);
 

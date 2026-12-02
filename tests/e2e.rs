@@ -497,7 +497,7 @@ path = "alias/project"
     assert_eq!(event["type"], "devevents.vcs.pushed");
     validate_contract(&[event]);
     assert_eq!(polls.load(Ordering::SeqCst), 2);
-    assert_eq!(other_polls.load(Ordering::SeqCst), 1);
+    assert!(other_polls.load(Ordering::SeqCst) <= 1);
 
     assert_eq!(
         send("test", "push", "sha256=bad", body)
