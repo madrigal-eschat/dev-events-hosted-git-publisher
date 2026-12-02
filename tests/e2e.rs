@@ -241,3 +241,90 @@ fn pull(number: u64, state: &str, head: &str, updated_at: &str) -> Value {
 fn now() -> String {
     OffsetDateTime::now_utc().format(&Rfc3339).unwrap()
 }
+
+#[path = "fixtures/bitbucket.rs"]
+mod bitbucket;
+
+async fn run_provider_scenario(
+    server: &MockServer,
+    stage: Arc<AtomicUsize>,
+    provider: &str,
+    repository: (&str, &str),
+    expected: (&str, &str, &str),
+) {
+    let (path, id) = repository;
+    let (push_strategy, subject, source) = expected;
+    let directory = tempdir().unwrap();
+    let (_broker, port) = mqtt_broker(&directory).await;
+    let mut subscriber = Subscriber::connect(port, TOPIC).await;
+    let database = directory.path().join("publisher.sqlite");
+    let config = directory.path().join("publisher.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+database = {database:?}
+max_concurrent_refreshes = 1
+[mqtt]
+host = "127.0.0.1"
+port = {port}
+topic = "{TOPIC}"
+client_id = "provider-e2e"
+[http]
+enabled = false
+bind = "127.0.0.1:1"
+[[providers]]
+key = "test"
+kind = "{provider}"
+api_base = "{}/"
+poll_interval_seconds = 1
+token_env = "PROVIDER_E2E_TOKEN"
+[[providers.repositories]]
+path = "{path}"
+"#,
+            server.uri()
+        ),
+    )
+    .unwrap();
+    let mut publisher = Process::spawn(
+        Command::new(env!("CARGO_BIN_EXE_dev-events-hosted-git-publisher"))
+            .arg("--config")
+            .arg(config)
+            .env("PROVIDER_E2E_TOKEN", "fixture-token"),
+    );
+    wait_for_baseline(&database, provider, id, push_strategy).await;
+    subscriber.expect_quiet(Duration::from_millis(200)).await;
+    stage.store(1, Ordering::SeqCst);
+    let mut events = vec![subscriber.receive().await];
+    assert_eq!(events[0]["type"], "devevents.vcs.pullrequest.opened");
+    stage.store(2, Ordering::SeqCst);
+    for _ in 0..3 {
+        events.push(subscriber.receive().await);
+    }
+    subscriber.expect_quiet(Duration::from_millis(1200)).await;
+    stage.store(3, Ordering::SeqCst);
+    events.push(subscriber.receive().await);
+    assert_eq!(events.last().unwrap()["type"], "devevents.vcs.pushed");
+    let types: BTreeSet<_> = events
+        .iter()
+        .map(|event| event["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        types,
+        [
+            "devevents.vcs.pushed",
+            "devevents.vcs.pullrequest.opened",
+            "devevents.vcs.pullrequest.updated",
+            "devevents.vcs.pullrequest.merged",
+            "devevents.vcs.pullrequest.closed"
+        ]
+        .into()
+    );
+    for event in &events {
+        assert_eq!(event["subject"], subject);
+        assert_eq!(event["source"], source);
+    }
+    validate_contract(&events);
+    subscriber.expect_quiet(Duration::from_millis(1200)).await;
+    publisher.terminate().await;
+}
