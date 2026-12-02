@@ -51,6 +51,9 @@ pub enum Pagination {
     /// JSON arrays with page/per_page parameters. An empty page ends the walk
     /// when the server supplies no pagination headers.
     Page { per_page: u32 },
+    /// Forgejo arrays with page/limit parameters and an optional total count.
+    /// The timeline API represents an empty list as JSON null.
+    Forgejo { limit: u32, nullable: bool },
     /// JSON objects with the named array and an optional "next" URL.
     BodyNext { items: &'static str },
 }
@@ -137,13 +140,18 @@ impl Http {
         pagination: Pagination,
         mut overlap: impl FnMut(&[T]) -> bool,
     ) -> Result<Pages<T>, Error> {
-        if let Pagination::Page { per_page } = pagination {
-            if per_page == 0 {
+        let size = match pagination {
+            Pagination::Page { per_page } => Some(("per_page", per_page)),
+            Pagination::Forgejo { limit, .. } => Some(("limit", limit)),
+            _ => None,
+        };
+        if let Some((parameter, size)) = size {
+            if size == 0 {
                 return Err(Error::configuration("invalid page size"));
             }
-            if !url.query_pairs().any(|(key, _)| key == "per_page") {
+            if !url.query_pairs().any(|(key, _)| key == parameter) {
                 url.query_pairs_mut()
-                    .append_pair("per_page", &per_page.to_string());
+                    .append_pair(parameter, &size.to_string());
             }
             if !url.query_pairs().any(|(key, _)| key == "page") {
                 url.query_pairs_mut().append_pair("page", "1");
@@ -157,11 +165,24 @@ impl Http {
             let (headers, body) = self.fetch::<Value>(url.clone()).await?;
             let (data, body_next) = match pagination {
                 Pagination::BodyNext { items } => envelope(body, items)?,
+                Pagination::Forgejo { nullable: true, .. } if body.is_null() => {
+                    (Value::Array(Vec::new()), None)
+                }
                 _ => (body, None),
             };
             let page: Vec<T> =
                 serde_json::from_value(data).map_err(|_| Error::permanent("malformed API page"))?;
-            let next = next_page(&url, &headers, body_next, pagination, page.is_empty())?;
+            let mut next = next_page(&url, &headers, body_next, pagination, page.is_empty())?;
+            if matches!(pagination, Pagination::Forgejo { .. })
+                && let Some(total) = forgejo_total(&headers)?
+            {
+                let count = items.len() + page.len();
+                if count >= total && !headers.contains_key(LINK) {
+                    next = None;
+                } else if count < total && next.is_none() {
+                    return Err(Error::permanent("incomplete Forgejo API page"));
+                }
+            }
             if let Some(next) = &next {
                 self.check_target(next)?;
                 if seen.contains(&cursor(next)) {
@@ -284,14 +305,20 @@ fn next_page(
         return body_next.as_deref().map(join).transpose();
     }
     let link = link_next(headers)?.as_deref().map(join).transpose()?;
-    if !matches!(pagination, Pagination::Gitlab | Pagination::Page { .. }) {
+    if !matches!(
+        pagination,
+        Pagination::Gitlab | Pagination::Page { .. } | Pagination::Forgejo { .. }
+    ) {
         return Ok(link);
     }
 
     let numbered = next_numbered_page(
         url,
         headers,
-        matches!(pagination, Pagination::Page { .. }),
+        matches!(
+            pagination,
+            Pagination::Page { .. } | Pagination::Forgejo { .. }
+        ),
         empty,
     )?;
     if let Some(link) = link {
@@ -303,6 +330,24 @@ fn next_page(
         return Ok(Some(link));
     }
     Ok(numbered)
+}
+
+fn forgejo_total(headers: &HeaderMap) -> Result<Option<usize>, Error> {
+    let mut values = headers.get_all("x-total-count").iter();
+    let total = values
+        .next()
+        .map(|value| {
+            value
+                .to_str()
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .ok_or_else(|| Error::permanent("malformed Forgejo result count"))
+        })
+        .transpose()?;
+    if values.next().is_some() {
+        return Err(Error::permanent("duplicate Forgejo result count"));
+    }
+    Ok(total)
 }
 
 fn next_numbered_page(

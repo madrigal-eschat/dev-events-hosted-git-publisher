@@ -116,7 +116,10 @@ impl Gitlab {
             }
             Err(error)
                 if !read_page
-                    && endpoint_unavailable(&error, prior.push != Some(PushState::Native)) =>
+                    && super::feature_unavailable(
+                        &error,
+                        prior.push != Some(PushState::Native),
+                    ) =>
             {
                 self.refs(repo).await
             }
@@ -331,7 +334,9 @@ impl Gitlab {
             .await;
         let events = match history {
             Ok(pages) => pages.items,
-            Err(error) if !read_page && endpoint_unavailable(&error, true) => return Ok(Vec::new()),
+            Err(error) if !read_page && super::feature_unavailable(&error, true) => {
+                return Ok(Vec::new());
+            }
             Err(error) => return Err(error),
         };
         Ok(state_transitions(events, iid, baseline, created, fields))
@@ -373,27 +378,6 @@ impl Adapter for Gitlab {
             pulls,
         }
     }
-}
-
-fn endpoint_unavailable(error: &Error, allow_not_found: bool) -> bool {
-    matches!(
-        error,
-        Error::Permanent {
-            status: Some(StatusCode::METHOD_NOT_ALLOWED),
-            ..
-        } | Error::Retryable {
-            status: Some(StatusCode::NOT_IMPLEMENTED),
-            retry_after: None,
-            ..
-        }
-    ) || (allow_not_found
-        && matches!(
-            error,
-            Error::Permanent {
-                status: Some(StatusCode::NOT_FOUND),
-                ..
-            }
-        ))
 }
 
 #[derive(Deserialize)]

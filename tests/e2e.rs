@@ -328,3 +328,6 @@ path = "{path}"
     subscriber.expect_quiet(Duration::from_millis(1200)).await;
     publisher.terminate().await;
 }
+
+#[path = "fixtures/codeberg.rs"]
+mod codeberg;

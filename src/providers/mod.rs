@@ -1,4 +1,5 @@
 pub mod bitbucket;
+pub mod codeberg;
 pub mod github;
 pub mod gitlab;
 pub mod http;
@@ -147,4 +148,27 @@ fn ref_snapshot(
         }
     }
     Ok(refs)
+}
+
+fn feature_unavailable(error: &http::Error, allow_not_found: bool) -> bool {
+    use http::Error;
+    use reqwest::StatusCode;
+    matches!(
+        error,
+        Error::Permanent {
+            status: Some(StatusCode::METHOD_NOT_ALLOWED),
+            ..
+        } | Error::Retryable {
+            status: Some(StatusCode::NOT_IMPLEMENTED),
+            retry_after: None,
+            ..
+        }
+    ) || (allow_not_found
+        && matches!(
+            error,
+            Error::Permanent {
+                status: Some(StatusCode::NOT_FOUND),
+                ..
+            }
+        ))
 }

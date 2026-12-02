@@ -18,7 +18,8 @@ use crate::{
     events::{CloudEvent, InvalidRepositoryUrl},
     outbox,
     providers::{
-        Adapter, Refresh, Repo, bitbucket::Bitbucket, github::Github, gitlab::Gitlab, http,
+        Adapter, Refresh, Repo, bitbucket::Bitbucket, codeberg::Codeberg, github::Github,
+        gitlab::Gitlab, http,
     },
     reconcile::reconcile,
     store::{NewOutboxRow, Store, StoreError, StoredRepo},
@@ -115,7 +116,12 @@ pub async fn start(config: Config, shutdown: CancellationToken) -> Result<Runnin
                     source,
                 })?)
             }
-            _ => return Err(Error::Unsupported(provider.key)),
+            Provider::Codeberg => {
+                Arc::new(Codeberg::new(&provider).map_err(|source| Error::Provider {
+                    instance: provider.key.clone(),
+                    source,
+                })?)
+            }
         };
         for repository in provider.repositories {
             let repo = tokio::select! {
