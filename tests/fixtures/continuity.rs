@@ -12,6 +12,7 @@ struct Fixture {
     server: MockServer,
     stage: Arc<AtomicUsize>,
     limited: Arc<AtomicUsize>,
+    push_reads: Arc<AtomicUsize>,
     transient: Arc<AtomicUsize>,
     subject: String,
 }
@@ -73,6 +74,7 @@ impl Fixture {
         }
         let stage = Arc::new(AtomicUsize::new(0));
         let limited = Arc::new(AtomicUsize::new(0));
+        let push_reads = Arc::new(AtomicUsize::new(0));
         let transient = Arc::new(AtomicUsize::new(0));
         let mut push_request = Mock::given(path(push));
         if provider == "gitlab" {
@@ -81,6 +83,7 @@ impl Fixture {
         push_request.respond_with({
             let stage = stage.clone();
             let limited = limited.clone();
+            let push_reads = push_reads.clone();
             let transient = transient.clone();
             let provider = provider.to_owned();
             let timestamps_by_stage = std::sync::Mutex::new(std::collections::BTreeMap::new());
@@ -104,6 +107,7 @@ impl Fixture {
                     "gitlab" => json!({"id":1,"created_at":OLD,"push_data":{"action":"pushed","ref_type":"branch"}}),
                     _ => json!({"id":1,"created":OLD,"op_type":"commit_repo","ref_name":"refs/heads/main","content":"{\"HeadCommit\":{\"Sha1\":\"base\"},\"Commits\":[]}"}),
                 };
+                push_reads.fetch_add(1, Ordering::SeqCst);
                 if provider == "bitbucket" {
                     return ok(json!({"values":[{"type":"branch","name":"main","target":{"hash":format!("head-{s}")}}]}));
                 }
@@ -142,6 +146,7 @@ impl Fixture {
             server,
             stage,
             limited,
+            push_reads,
             transient,
             subject,
         }
@@ -377,6 +382,14 @@ async fn all_providers_and_two_github_instances_poll_independently() {
         (failing.limited.load(Ordering::SeqCst) > 0).then_some(())
     })
     .await;
+    let failed_refresh_started = state(&database, "github", "east").unwrap();
+    until("rate-limited refresh to finish and enter backoff", || {
+        let current = state(&database, "github", "east")?;
+        (current["pulls"]["last_complete_at"]
+            != failed_refresh_started["pulls"]["last_complete_at"])
+            .then_some(())
+    })
+    .await;
     healthy.set(2);
     let event = subscriber.receive().await;
     assert_eq!(event["subject"], healthy.subject);
@@ -509,7 +522,10 @@ async fn broker_and_publisher_restart_preserve_pending_bytes_and_catch_up() {
         assert!(subjects.insert(event["subject"].as_str().unwrap().to_owned()));
         events.push(event);
     }
-    assert_eq!(subjects, [github.subject, bitbucket.subject].into());
+    assert_eq!(
+        subjects,
+        [github.subject.clone(), bitbucket.subject.clone()].into()
+    );
     until("outbox ACK and deletion", || {
         let remaining = db(&database)
             .ok()?
@@ -520,14 +536,20 @@ async fn broker_and_publisher_restart_preserve_pending_bytes_and_catch_up() {
         (remaining == 0).then_some(())
     })
     .await;
-    for (provider, instance) in [("github", "test"), ("bitbucket", "snapshot")] {
+    for (provider, instance, fixture) in [
+        ("github", "test", &github),
+        ("bitbucket", "snapshot", &bitbucket),
+    ] {
         let first_complete =
             state(&database, provider, instance).unwrap()["pulls"]["last_complete_at"].clone();
+        let first_reads = fixture.push_reads.load(Ordering::SeqCst);
         until(
             "another completed overlapping refresh after restart",
             || {
                 let current = state(&database, provider, instance)?;
-                (current["pulls"]["last_complete_at"] != first_complete).then_some(())
+                (current["pulls"]["last_complete_at"] != first_complete
+                    && fixture.push_reads.load(Ordering::SeqCst) > first_reads)
+                    .then_some(())
             },
         )
         .await;
