@@ -204,29 +204,6 @@ impl Github {
                 }
             }
 
-            // A creation preceding a lifecycle action is recoverable from
-            // created_at. Open snapshots otherwise supply current branch fields.
-            if let Some(created_at) = pull.created_at
-                && prior
-                    .pulls
-                    .baseline
-                    .is_some_and(|baseline| created_at > baseline)
-                && !prior.pulls.requests.contains_key(&number)
-                && transitions
-                    .first()
-                    .is_some_and(|event| event.occurred_at >= created_at)
-            {
-                transitions.insert(
-                    0,
-                    transition(
-                        format!("{number}:created"),
-                        &number,
-                        created_at,
-                        PrAction::Opened,
-                        PrState::Open,
-                    ),
-                );
-            }
             let snapshot = pull.snapshot()?;
             let stale = transitions.last().is_some_and(|event| {
                 snapshot.pr.state != event.observed.pr.state
@@ -243,7 +220,29 @@ impl Github {
                 && baseline.is_some_and(|baseline| {
                     pull.historical_terminal(&snapshot, &transitions, baseline)
                 });
-            if !stale && !historical_terminal {
+            let include_snapshot = !stale && !historical_terminal;
+            // The provider creation time can recover the opening of a PR
+            // first seen after another lifecycle action, even without a timeline.
+            if let Some(created_at) = pull.created_at
+                && baseline.is_some_and(|baseline| created_at > baseline)
+                && !prior.pulls.requests.contains_key(&number)
+                && (transitions
+                    .first()
+                    .is_some_and(|event| event.occurred_at >= created_at)
+                    || (include_snapshot && snapshot.pr.state != PrState::Open))
+            {
+                transitions.insert(
+                    0,
+                    transition(
+                        format!("{number}:created"),
+                        &number,
+                        created_at,
+                        PrAction::Opened,
+                        PrState::Open,
+                    ),
+                );
+            }
+            if include_snapshot {
                 observation.snapshot.insert(number, snapshot);
             }
             observation.transitions.extend(transitions);
@@ -982,6 +981,83 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["3", "4", "6"]
         );
+    }
+
+    #[tokio::test]
+    async fn new_terminal_pull_emits_opened_before_terminal_when_timeline_is_unavailable() {
+        use crate::{
+            domain::{EventKind, RepoObservation},
+            reconcile::reconcile,
+        };
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+        for (status, terminal, expected) in [
+            (404, "closed_at", EventKind::Closed),
+            (405, "merged_at", EventKind::Merged),
+        ] {
+            let server = MockServer::start().await;
+            // Equal second-resolution timestamps are possible for rapid actions.
+            let at = "2026-01-01T00:00:01Z";
+            let pull = json!({
+                "number": 1, "state": "closed", "merged": terminal == "merged_at",
+                "created_at": at, "updated_at": at, (terminal): at,
+                "head": {}, "base": {}
+            });
+            Mock::given(path("/repos/owner/project/pulls"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!([pull])))
+                .mount(&server)
+                .await;
+            Mock::given(path("/repos/owner/project/issues/1/timeline"))
+                .respond_with(ResponseTemplate::new(status))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let github = Github {
+                webhook_secret: None,
+                instance: "test".into(),
+                http: Http::new(
+                    Url::parse(&server.uri()).unwrap(),
+                    HeaderMap::new(),
+                    Duration::from_secs(2),
+                )
+                .unwrap(),
+            };
+            let repo = Repo::new(
+                RepoKey {
+                    provider: Provider::Github,
+                    instance: "test".into(),
+                    id: "42".into(),
+                },
+                Url::parse("https://github.example/owner/project").unwrap(),
+                "owner/project".into(),
+            )
+            .unwrap();
+            let mut prior = RepoState::default();
+            prior.pulls.baseline = Some(
+                OffsetDateTime::parse(
+                    "2026-01-01T00:00:00Z",
+                    &time::format_description::well_known::Rfc3339,
+                )
+                .unwrap(),
+            );
+            let pulls = github.pulls(&repo, &prior).await.unwrap();
+            let proposal = reconcile(
+                &prior,
+                RepoObservation {
+                    observed_at: OffsetDateTime::now_utc(),
+                    pushes: None,
+                    pulls: Some(pulls),
+                },
+            );
+            assert_eq!(
+                proposal
+                    .events
+                    .iter()
+                    .map(|event| event.kind)
+                    .collect::<Vec<_>>(),
+                [EventKind::Opened, expected],
+            );
+        }
     }
 
     #[tokio::test]
