@@ -1,0 +1,86 @@
+name: CI
+
+on: [pull_request, push]
+
+permissions:
+  contents: read
+
+jobs:
+  commitlint:
+    if: ${{ github.event.deleted != true }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26.13.x'
+          cache: npm
+      - run: npm ci
+      - name: Lint commit messages
+        env:
+          COMMIT_FROM: ${{ github.event.pull_request.base.sha || github.event.before }}
+          COMMIT_TO: ${{ github.event.pull_request.head.sha || github.event.after }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PUSH_REF: ${{ github.ref }}
+        run: bash .github/lint-commit-range.sh
+
+  check:
+    if: ${{ github.event.deleted != true }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26.13.x'
+          cache: npm
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: sudo apt-get update && sudo apt-get install -y mosquitto
+      - run: python -m pip install pre-commit
+      - run: npm ci
+      - run: pre-commit run --all-files
+      - run: npm test
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked --lib --bins
+      - run: cargo test --locked --test e2e --test gitlab_e2e
+
+  prose-lint:
+    if: ${{ github.event.deleted != true }}
+    uses: madrigal-eschat/ci-workflows/.github/workflows/_prose-lint.yml@35e6a780365347e506966f8f716dd716de62fda6
+    with:
+      files: MESSAGE-FORMAT.md CLAUDE.md
+
+  markdown-lint:
+    if: ${{ github.event.deleted != true }}
+    uses: madrigal-eschat/ci-workflows/.github/workflows/_markdown-lint.yml@35e6a780365347e506966f8f716dd716de62fda6
+    with:
+      files: MESSAGE-FORMAT.md CLAUDE.md
+
+  release:
+    needs: [commitlint, check, prose-lint, markdown-lint]
+    if: ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+    runs-on: ubuntu-latest
+    concurrency:
+      group: release-${{ github.event.repository.default_branch }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26.13.x'
+          cache: npm
+      - run: npm ci
+      - run: npx --no-install semantic-release --branches "$DEFAULT_BRANCH"
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
