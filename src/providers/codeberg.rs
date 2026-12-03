@@ -105,7 +105,9 @@ impl Codeberg {
         match self.can_read_activity().await {
             Ok(true) => {}
             Ok(false) => return self.refs(repo).await,
-            Err(Error::Retryable { .. }) if established_refs => return self.refs(repo).await,
+            Err(error) if established_refs && retryable_without_throttle(&error) => {
+                return self.refs(repo).await;
+            }
             Err(error) => return Err(error),
         }
         if self
@@ -163,7 +165,9 @@ impl Codeberg {
                     .insert(repo.key().id.clone(), Instant::now() + CAPABILITY_TTL);
                 self.refs(repo).await
             }
-            Err(Error::Retryable { .. }) if established_refs => self.refs(repo).await,
+            Err(error) if established_refs && retryable_without_throttle(&error) => {
+                self.refs(repo).await
+            }
             Err(error) => Err(error),
         }
     }
@@ -385,6 +389,14 @@ impl Adapter for Codeberg {
             pulls,
         }
     }
+}
+
+fn retryable_without_throttle(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Retryable { status, retry_after: None, .. }
+            if !matches!(status, Some(StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS))
+    )
 }
 
 fn forbidden(error: &Error) -> bool {

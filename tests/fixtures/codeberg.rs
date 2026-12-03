@@ -309,3 +309,57 @@ async fn codeberg_timeline_permission_failure_only_falls_back_on_the_first_page(
         assert!(adapter.refresh(&repo, &prior).await.pulls.is_err());
     }
 }
+
+#[tokio::test]
+async fn codeberg_established_refs_propagate_probe_throttling() {
+    use dev_events_hosted_git_publisher::{
+        domain::{PushState, RepoState},
+        providers::{Adapter, http::Error},
+    };
+
+    for (probe, status, retry_after) in [
+        ("/user", 429, None),
+        ("/repos/team/project/activities/feeds", 503, Some("25")),
+    ] {
+        let server = MockServer::start().await;
+        mock_repository_and_refs(&server, 0).await;
+        if probe != "/user" {
+            Mock::given(path("/user"))
+                .respond_with(ok(json!({"is_admin": true})))
+                .mount(&server)
+                .await;
+        }
+        let mut throttled = ResponseTemplate::new(status);
+        if let Some(delay) = retry_after {
+            throttled = throttled.insert_header("Retry-After", delay);
+        }
+        Mock::given(path(probe))
+            .respond_with(throttled)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/repos/team/project/pulls"))
+            .respond_with(ok(json!([])))
+            .mount(&server)
+            .await;
+
+        let adapter = codeberg_adapter(&server, true);
+        let repo = adapter.resolve("team/project").await.unwrap();
+        let prior = RepoState {
+            push: Some(PushState::Refs(Default::default())),
+            ..RepoState::default()
+        };
+        let refresh = adapter.refresh(&repo, &prior).await;
+        assert!(refresh.pulls.is_ok());
+        let Err(Error::Retryable {
+            status: Some(actual),
+            retry_after: delay,
+            ..
+        }) = refresh.pushes
+        else {
+            panic!("expected throttling error, got {:?}", refresh.pushes);
+        };
+        assert_eq!(actual.as_u16(), status);
+        assert_eq!(delay, retry_after.map(|_| Duration::from_secs(25)));
+    }
+}
