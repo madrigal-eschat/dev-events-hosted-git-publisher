@@ -250,3 +250,25 @@ fn repository_paths_require_nonempty_components() {
     let config = Config::parse(&input, |_| None).unwrap();
     assert_eq!(config.providers[0].repositories[0].path, "org/group/repo");
 }
+
+#[test]
+fn wildcard_requires_one_final_star_and_a_valid_namespace() {
+    for path in [
+        "*",
+        "owner/re*",
+        "owner/*/repo",
+        "owner/group/*",
+        "owner/./*",
+    ] {
+        let input = EXAMPLE.replace("github/rest-api-description", path);
+        assert!(Config::parse(&input, |_| None).is_err(), "{path}");
+    }
+    let input = EXAMPLE.replace("github/rest-api-description", "owner/*");
+    assert!(Config::parse(&input, |_| None).is_ok());
+    let duplicate = format!("{input}\n[[providers.repositories]]\npath = \"OWNER/*\"");
+    assert!(Config::parse(&duplicate, |_| None).is_err());
+    let gitlab = input
+        .replace("kind = \"github\"", "kind = \"gitlab\"")
+        .replace("owner/*", "owner/group/*");
+    assert!(Config::parse(&gitlab, |_| None).is_ok());
+}

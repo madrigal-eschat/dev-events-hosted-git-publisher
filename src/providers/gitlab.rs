@@ -34,6 +34,22 @@ pub struct Gitlab {
 }
 
 impl Gitlab {
+    fn canonical_repo(&self, project: Project) -> Result<Repo, Error> {
+        let id = project.id.to_string();
+        let web_url = Url::parse(&project.web_url)
+            .map_err(|_| Error::permanent("malformed GitLab repository URL"))?;
+        Repo::new(
+            RepoKey {
+                provider: Provider::Gitlab,
+                instance: self.instance.clone(),
+                id: id.clone(),
+            },
+            web_url,
+            id,
+        )
+        .map(|repo| repo.with_namespace_path(project.path_with_namespace))
+    }
+
     pub fn new(config: &ProviderConfig) -> Result<Self, Error> {
         let mut headers = HeaderMap::new();
         if let Some(token) = &config.token {
@@ -379,18 +395,31 @@ impl Adapter for Gitlab {
             ));
         }
         let project = self.http.get::<Project>(self.endpoint(path, &[])?).await?;
-        let id = project.id.to_string();
-        let web_url = Url::parse(&project.web_url)
-            .map_err(|_| Error::permanent("malformed GitLab repository URL"))?;
-        Repo::new(
-            RepoKey {
-                provider: Provider::Gitlab,
-                instance: self.instance.clone(),
-                id: id.clone(),
-            },
-            web_url,
-            id,
-        )
+        self.canonical_repo(project)
+    }
+
+    async fn discover(&self, namespace: &str) -> Result<Vec<Repo>, Error> {
+        if namespace.split('/').any(str::is_empty) {
+            return Err(Error::configuration("expected a GitLab group path"));
+        }
+        let mut url = self.http.endpoint(&["groups", namespace, "projects"])?;
+        url.query_pairs_mut()
+            .append_pair("include_subgroups", "true")
+            .append_pair("with_shared", "false");
+        let projects = self.all::<Project>(url).await?;
+        projects
+            .into_iter()
+            .map(|project| {
+                if !project.path_with_namespace.as_deref().is_some_and(|path| {
+                    path.contains('/') && path.split('/').all(|part| !part.trim().is_empty())
+                }) {
+                    return Err(Error::permanent(
+                        "missing or malformed GitLab project namespace",
+                    ));
+                }
+                self.canonical_repo(project)
+            })
+            .collect()
     }
 
     async fn refresh(&self, repo: &Repo, previous: &RepoState) -> Refresh {
@@ -411,6 +440,7 @@ impl Adapter for Gitlab {
 struct Project {
     id: u64,
     web_url: String,
+    path_with_namespace: Option<String>,
 }
 
 #[derive(Deserialize)]

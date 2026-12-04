@@ -9,6 +9,9 @@ mod hooks;
 #[cfg(test)]
 mod http_tests;
 
+#[cfg(test)]
+mod discovery_tests;
+
 use async_trait::async_trait;
 use reqwest::header::HeaderMap;
 use thiserror::Error;
@@ -23,6 +26,7 @@ pub struct Repo {
     key: RepoKey,
     web_url: Url,
     path: String,
+    namespace_path: Option<String>,
 }
 
 impl Repo {
@@ -35,7 +39,12 @@ impl Repo {
                 "missing canonical repository identity or route",
             ));
         }
-        Ok(Self { key, web_url, path })
+        Ok(Self {
+            key,
+            web_url,
+            path,
+            namespace_path: None,
+        })
     }
 
     pub fn key(&self) -> &RepoKey {
@@ -48,6 +57,16 @@ impl Repo {
 
     pub fn path(&self) -> &str {
         &self.path
+    }
+
+    /// The canonical namespace and repository name, when polling uses a numeric route.
+    pub(crate) fn namespace_path(&self) -> Option<&str> {
+        self.namespace_path.as_deref()
+    }
+
+    pub(crate) fn with_namespace_path(mut self, namespace_path: Option<String>) -> Self {
+        self.namespace_path = namespace_path;
+        self
     }
 }
 
@@ -90,6 +109,13 @@ pub enum HookError {
 #[async_trait]
 pub trait Adapter: Send + Sync {
     async fn resolve(&self, path: &str) -> Result<Repo, http::Error>;
+
+    /// Return the canonical repositories from a complete namespace listing.
+    async fn discover(&self, _namespace: &str) -> Result<Vec<Repo>, http::Error> {
+        Err(http::Error::configuration(
+            "repository discovery unsupported",
+        ))
+    }
 
     async fn refresh(&self, repo: &Repo, previous: &RepoState) -> Refresh;
 

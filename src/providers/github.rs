@@ -34,6 +34,30 @@ pub struct Github {
 }
 
 impl Github {
+    fn canonical_repo(
+        &self,
+        response: Repository,
+        fallback_path: Option<&str>,
+    ) -> Result<Repo, Error> {
+        let canonical_path = response
+            .full_name
+            .as_deref()
+            .or(fallback_path)
+            .ok_or_else(|| Error::permanent("missing GitHub canonical repository path"))?;
+        self.repo_endpoint(canonical_path, &[])?;
+        let web_url = Url::parse(&response.html_url)
+            .map_err(|_| Error::permanent("malformed GitHub repository URL"))?;
+        Repo::new(
+            RepoKey {
+                provider: Provider::Github,
+                instance: self.instance.clone(),
+                id: response.id.to_string(),
+            },
+            web_url,
+            canonical_path.to_owned(),
+        )
+    }
+
     pub fn new(config: &ProviderConfig) -> Result<Self, Error> {
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -290,19 +314,26 @@ impl Adapter for Github {
 
     async fn resolve(&self, path: &str) -> Result<Repo, Error> {
         let response: Repository = self.http.get(self.repo_endpoint(path, &[])?).await?;
-        let canonical_path = response.full_name.as_deref().unwrap_or(path);
-        self.repo_endpoint(canonical_path, &[])?;
-        let web_url = Url::parse(&response.html_url)
-            .map_err(|_| Error::permanent("malformed GitHub repository URL"))?;
-        Repo::new(
-            RepoKey {
-                provider: Provider::Github,
-                instance: self.instance.clone(),
-                id: response.id.to_string(),
-            },
-            web_url,
-            canonical_path.to_owned(),
-        )
+        self.canonical_repo(response, Some(path))
+    }
+
+    async fn discover(&self, namespace: &str) -> Result<Vec<Repo>, Error> {
+        if namespace.contains('/') {
+            return Err(Error::configuration(
+                "expected a single repository namespace slug",
+            ));
+        }
+        let mut url = self.http.endpoint(&["orgs", namespace, "repos"])?;
+        url.query_pairs_mut().append_pair("per_page", "100");
+        let repos = self
+            .http
+            .pages::<Repository>(url, Pagination::Link, |_| false)
+            .await?
+            .items;
+        repos
+            .into_iter()
+            .map(|repo| self.canonical_repo(repo, None))
+            .collect()
     }
 
     async fn refresh(&self, repo: &Repo, previous: &RepoState) -> Refresh {
