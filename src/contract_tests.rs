@@ -14,7 +14,10 @@ const EXAMPLE: &str = include_str!("../config.example.toml");
 fn loads_example_without_secrets() {
     let config = Config::parse(EXAMPLE, |_| None).unwrap();
     assert_eq!(config.max_concurrent_refreshes, 4);
-    assert_eq!(config.mqtt.topic, "dev-events");
+    assert_eq!(
+        config.mqtt.topic.for_host("github.com").unwrap(),
+        "dev-events/github.com"
+    );
     assert!(!config.http.enabled);
     assert_eq!(config.providers[0].kind, Provider::Github);
     assert_eq!(
@@ -49,8 +52,14 @@ fn rejects_invalid_configuration() {
             "subject = 'https://example.com'\nomit_subject = true",
         ),
         ("omit_subject = false", "subject = 'file:///test'"),
-        ("topic = \"dev-events\"", "topic = 'dev-events/#'"),
-        ("topic = \"dev-events\"", "topic = 'dev+events'"),
+        (
+            "topic_prefix = \"dev-events\"",
+            "topic_prefix = 'dev-events/#'",
+        ),
+        (
+            "topic_prefix = \"dev-events\"",
+            "topic_prefix = 'dev+events'",
+        ),
         ("port = 1883", "port = 1883\nusername_env = 'TEST_USER'"),
     ] {
         let bad = EXAMPLE.replace(from, to);
@@ -61,9 +70,15 @@ fn rejects_invalid_configuration() {
         );
     }
     let topic = "é".repeat(32768);
-    let oversized = EXAMPLE.replace("topic = \"dev-events\"", &format!("topic = '{topic}'"));
+    let oversized = EXAMPLE.replace(
+        "topic_prefix = \"dev-events\"",
+        &format!("topic_prefix = '{topic}'"),
+    );
     assert!(Config::parse(&oversized, |_| None).is_err());
-    let nul = EXAMPLE.replace("topic = \"dev-events\"", r#"topic = "dev\u0000events""#);
+    let nul = EXAMPLE.replace(
+        "topic_prefix = \"dev-events\"",
+        r#"topic_prefix = "dev\u0000events""#,
+    );
     assert!(Config::parse(&nul, |_| None).is_err());
     let (root, provider) = EXAMPLE.split_once("[[providers]]").unwrap();
     assert!(Config::parse(root, |_| None).is_err());
@@ -271,4 +286,42 @@ fn wildcard_requires_one_final_star_and_a_valid_namespace() {
         .replace("kind = \"github\"", "kind = \"gitlab\"")
         .replace("owner/*", "owner/group/*");
     assert!(Config::parse(&gitlab, |_| None).is_ok());
+}
+
+#[test]
+fn mqtt_topic_prefix_routes_by_canonical_service_host() {
+    let config = Config::parse(
+        &EXAMPLE.replace(
+            "topic_prefix = \"dev-events\"",
+            "topic_prefix = \"dev-events/team/\"",
+        ),
+        |_| None,
+    )
+    .unwrap();
+    for (url, expected) in [
+        (
+            "https://gitlab.example.org:9443/group/repo",
+            "dev-events/team/gitlab.example.org",
+        ),
+        ("https://github.com/org/repo", "dev-events/team/github.com"),
+    ] {
+        let url = Url::parse(url).unwrap();
+        assert_eq!(
+            config.mqtt.topic.for_host(url.host_str().unwrap()).unwrap(),
+            expected
+        );
+    }
+    let both = EXAMPLE.replace(
+        "topic_prefix = \"dev-events\"",
+        "topic = \"dev-events\"\ntopic_prefix = \"dev-events\"",
+    );
+    assert!(Config::parse(&both, |_| None).is_err());
+    let legacy = EXAMPLE.replace("topic_prefix = \"dev-events\"", "topic = \"dev-events\"");
+    let legacy = Config::parse(&legacy, |_| None).unwrap();
+    assert_eq!(
+        legacy.mqtt.topic.for_host("gitlab.example.org").unwrap(),
+        "dev-events"
+    );
+    let missing = EXAMPLE.replace("topic_prefix = \"dev-events\"", "");
+    assert!(Config::parse(&missing, |_| None).is_err());
 }

@@ -280,7 +280,7 @@ pub async fn start(config: Config, shutdown: CancellationToken) -> Result<Runnin
 }
 
 struct PollResources {
-    topic: String,
+    topic: crate::config::PublishTopic,
     store: Store,
     permits: Arc<Semaphore>,
     registry: Arc<Registry>,
@@ -468,7 +468,7 @@ struct Poll {
     repository: RepositoryConfig,
     adapter: Arc<dyn Adapter>,
     interval: Duration,
-    topic: String,
+    topic: crate::config::PublishTopic,
     store: Store,
     permits: Arc<Semaphore>,
     shutdown: CancellationToken,
@@ -573,7 +573,12 @@ impl Poll {
                 )?;
                 rows.push(NewOutboxRow {
                     event_id: id.to_string(),
-                    topic: self.topic.clone(),
+                    topic: self.topic.for_host(
+                        self.repo
+                            .web_url()
+                            .host_str()
+                            .expect("resolved repository has a host"),
+                    )?,
                     payload: serde_json::to_vec(&event)?,
                 });
             }
@@ -599,6 +604,8 @@ async fn wait_until(deadline: Option<Instant>) {
 
 #[derive(Debug, Error)]
 enum CommitError {
+    #[error(transparent)]
+    MqttTopic(#[from] crate::config::ConfigError),
     #[error(transparent)]
     Store(#[from] StoreError),
     #[error(transparent)]

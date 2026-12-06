@@ -4,7 +4,7 @@ max_concurrent_refreshes = 4
 [mqtt]
 host = "127.0.0.1"
 port = 1883
-topic = "dev-events"
+topic_prefix = "dev-events"
 client_id = "hosted-git-publisher"
 # username_env = "DEVEVENTS_MQTT_USERNAME"
 # password_env = "DEVEVENTS_MQTT_PASSWORD"

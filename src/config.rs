@@ -19,9 +19,37 @@ pub struct Config {
 pub struct MqttConfig {
     pub host: String,
     pub port: u16,
-    pub topic: String,
+    pub topic: PublishTopic,
     pub client_id: String,
     pub credentials: Option<MqttCredentials>,
+}
+
+#[derive(Clone, Debug)]
+pub enum PublishTopic {
+    Exact(String),
+    ServiceHost(String),
+}
+
+impl PublishTopic {
+    pub fn for_host(&self, host: &str) -> Result<String, ConfigError> {
+        match self {
+            Self::Exact(topic) => Ok(topic.clone()),
+            Self::ServiceHost(prefix) => {
+                let topic = format!("{prefix}/{host}");
+                validate_mqtt_topic(&topic)?;
+                Ok(topic)
+            }
+        }
+    }
+}
+
+fn validate_mqtt_topic(topic: &str) -> Result<(), ConfigError> {
+    if topic.is_empty() || topic.len() > usize::from(u16::MAX) || topic.contains(['#', '+', '\0']) {
+        return Err(invalid(
+            "MQTT topic must be nonempty, at most 65535 bytes, and contain no wildcards or NUL",
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -165,7 +193,8 @@ struct RawConfig {
 struct RawMqtt {
     host: String,
     port: u16,
-    topic: String,
+    topic: Option<String>,
+    topic_prefix: Option<String>,
     client_id: String,
     username_env: Option<String>,
     password_env: Option<String>,
@@ -181,14 +210,27 @@ impl RawMqtt {
                 "MQTT requires a host, client ID, and positive port",
             ));
         }
-        if self.topic.is_empty()
-            || self.topic.len() > u16::MAX.into()
-            || self.topic.contains(['#', '+', '\0'])
-        {
-            return Err(invalid(
-                "MQTT topic must be nonempty, at most 65535 bytes, and contain no wildcards or NUL",
-            ));
-        }
+        let topic = match (self.topic, self.topic_prefix) {
+            (Some(topic), None) => {
+                validate_mqtt_topic(&topic)?;
+                PublishTopic::Exact(topic)
+            }
+            (None, Some(prefix)) => {
+                let prefix = prefix.trim_end_matches('/');
+                validate_mqtt_topic(prefix)?;
+                if prefix.len() > usize::from(u16::MAX) - 2 {
+                    return Err(invalid(
+                        "MQTT topic prefix must leave room for the service hostname",
+                    ));
+                }
+                PublishTopic::ServiceHost(prefix.to_owned())
+            }
+            _ => {
+                return Err(invalid(
+                    "configure exactly one of mqtt.topic_prefix or mqtt.topic",
+                ));
+            }
+        };
         let credentials = match (self.username_env, self.password_env) {
             (None, None) => None,
             (Some(username), Some(password)) => Some(MqttCredentials {
@@ -204,7 +246,7 @@ impl RawMqtt {
         Ok(MqttConfig {
             host: self.host,
             port: self.port,
-            topic: self.topic,
+            topic,
             client_id: self.client_id,
             credentials,
         })
