@@ -81,29 +81,34 @@ pub async fn mqtt_broker(directory: &TempDir) -> (Process, u16) {
 }
 
 pub async fn start_broker(directory: &TempDir, port: u16) -> Process {
-    let config = directory.path().join("mosquitto.conf");
-    std::fs::write(
-        &config,
-        format!("listener {port} 127.0.0.1\nallow_anonymous true\npersistence false\n"),
-    )
-    .unwrap();
-    let broker = Process::spawn(
+    let log = directory.path().join("mosquitto.log");
+    // Mosquitto 2.x opens a loopback-only listener when started without a config.
+    let mut broker = Process::spawn(
         Command::new("mosquitto")
-            .arg("-c")
-            .arg(config)
+            .args(["-p", &port.to_string()])
             .stdout(Stdio::null())
-            .stderr(Stdio::null()),
+            .stderr(std::fs::File::create(&log).unwrap()),
     );
-    timeout(DEADLINE, async {
-        while TcpStream::connect((Ipv4Addr::LOCALHOST, port))
-            .await
-            .is_err()
-        {
+    let ready = timeout(DEADLINE, async {
+        loop {
+            if let Some(status) = broker.0.try_wait().unwrap() {
+                return Err(status);
+            }
+            if TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+                .await
+                .is_ok()
+            {
+                return Ok(());
+            }
             sleep(Duration::from_millis(20)).await;
         }
     })
-    .await
-    .expect("Mosquitto did not start");
+    .await;
+    assert!(
+        matches!(ready, Ok(Ok(()))),
+        "Mosquitto did not start on port {port}: {ready:?}\n{}",
+        std::fs::read_to_string(log).unwrap_or_default()
+    );
     broker
 }
 
