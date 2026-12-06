@@ -31,7 +31,58 @@ dev-events-hosted-git-publisher --config publisher.toml
 
 The [example configuration](config.example.toml) polls a public GitHub repository every five minutes and keeps the HTTP listener off. The first successful poll records a baseline without publishing historical events. To see an event on demand, configure a repository you control, let its first poll finish, then push a commit or open a pull request. Stop the worker with Ctrl+C.
 
-## Common configuration
+## Run with Docker
+
+Every release publishes a multi-architecture image (`linux/amd64` and `linux/arm64`) to the GitHub Container Registry:
+
+```sh
+docker pull ghcr.io/madrigal-eschat/dev-events-hosted-git-publisher:latest
+```
+
+The image holds only the worker binary and CA certificates. It contains no configuration or secrets. The process runs as the non-root user `publisher` (UID 10001) and reads its configuration from `/etc/dev-events/config.toml`. Mount your file there, read-only. SQLite state lives in the `/data` volume, so keep that volume across restarts to retain cursors and pending events.
+
+In the mounted configuration, set `database = "/data/publisher.sqlite3"`. Point `mqtt.host` at your broker. To accept webhooks, set `http.enabled = true` and `http.bind = "0.0.0.0:8080"`, because a listener on `127.0.0.1` inside the container is unreachable from outside it. The image exposes port 8080.
+
+```sh
+docker run -d --name hosted-git-publisher \
+  -v "$PWD/publisher.toml:/etc/dev-events/config.toml:ro" \
+  -v hosted-git-publisher-data:/data \
+  -p 8080:8080 \
+  -e DEVEVENTS_GITHUB_TOKEN \
+  -e DEVEVENTS_GITHUB_WEBHOOK_SECRET \
+  ghcr.io/madrigal-eschat/dev-events-hosted-git-publisher:latest
+```
+
+Secrets come from environment variables only. The configuration names each variable with `token_env`, `webhook_secret_env`, `username_env` or `password_env`. Pass them with `-e NAME` (which copies the value from your shell), `--env-file`, or the `environment` key in Compose. Omit `-p 8080:8080` if HTTP is off.
+
+A Compose file that runs the worker next to Mosquitto:
+
+```yaml
+services:
+  mosquitto:
+    image: eclipse-mosquitto:2.0.22
+    volumes:
+      - ./mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+  publisher:
+    image: ghcr.io/madrigal-eschat/dev-events-hosted-git-publisher:latest
+    depends_on:
+      - mosquitto
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      DEVEVENTS_GITHUB_TOKEN:
+      DEVEVENTS_GITHUB_WEBHOOK_SECRET:
+    volumes:
+      - ./publisher.toml:/etc/dev-events/config.toml:ro
+      - publisher-data:/data
+volumes:
+  publisher-data:
+```
+
+Set `mqtt.host = "mosquitto"` in `publisher.toml`. The `mosquitto.conf` file needs a listener, for example `listener 1883` and `allow_anonymous true` for a private network. Add authentication and TLS termination for anything exposed beyond a trusted network.
+
+Each release is tagged `X.Y.Z`, `X.Y` and `latest`. Pin `X.Y.Z` for fully reproducible deployments. Use `X.Y` for patch updates only. Use `latest` to follow every release, including major ones. Replace `latest` in the Compose file with a pinned tag for production.
 
 Keep the top-level settings from the example and replace the sample provider block with any of the blocks below. You can put several provider blocks in one file. Replace the illustrative repository paths with repositories you can read.
 

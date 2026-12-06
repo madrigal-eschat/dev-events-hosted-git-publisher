@@ -92,3 +92,11 @@ npm test
 ```
 
 Commit messages use Conventional Commits. CI lints the complete PR or push range. When CI enumerates initial history, the original repository root `785b9c47805231eeeec6439afe648dbf27761c10` is exempt because it predates this policy. Each newly introduced commit is subject to linting. After all checks pass on a push to the default branch, semantic-release uses Conventional Commits to tag and publish a GitHub release.
+
+## Container image
+
+The [Dockerfile](Dockerfile) builds the worker in `rust:<version>-slim-trixie` and copies the binary into a pinned `debian:trixie-<date>-slim` runtime image with CA certificates. The process runs as UID 10001, reads `/etc/dev-events/config.toml` and writes state to the `/data` volume. Bump the pinned Rust and Debian tags by hand, using exact version tags.
+
+The `docker-build` CI job builds the image on every pull request and push without publishing, and the `release` job waits for it. The `docker-publish` job runs only after `release` publishes a version. The `@semantic-release/exec` plugin writes `version=<X.Y.Z>` to `$GITHUB_OUTPUT` from its `successCmd`, which is the job output that gates publishing. A release created with `GITHUB_TOKEN` cannot trigger another workflow, so publishing happens in the same workflow run. The job checks out the `vX.Y.Z` tag, builds `linux/amd64` and `linux/arm64`, and pushes `ghcr.io/madrigal-eschat/dev-events-hosted-git-publisher` with the tags `X.Y.Z`, `X.Y` and `latest`.
+
+The release version comes from semantic-release and the Git tag, and is passed to the image as the `VERSION` build argument for the OCI version label. The `version` fields in `Cargo.toml` and `package.json` are not updated by releases.
