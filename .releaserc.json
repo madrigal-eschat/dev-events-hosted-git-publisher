@@ -4,6 +4,10 @@
     ["@semantic-release/commit-analyzer", {"preset": "conventionalcommits"}],
     ["@semantic-release/release-notes-generator", {"preset": "conventionalcommits"}],
     [
+      "@semantic-release/exec",
+      {"successCmd": "echo \"version=${nextRelease.version}\" >> \"$GITHUB_OUTPUT\""}
+    ],
+    [
       "@semantic-release/github",
       {
         "successCommentCondition": false,
