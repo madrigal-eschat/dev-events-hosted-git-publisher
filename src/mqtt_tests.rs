@@ -173,7 +173,7 @@ async fn queued_event(path: &std::path::Path) -> (Store, NewOutboxRow, TcpListen
     let config = MqttConfig {
         host: "127.0.0.1".into(),
         port: listener.local_addr().unwrap().port(),
-        topic: "different-configured-topic".into(),
+        topic: crate::config::PublishTopic::Exact("different-configured-topic".into()),
         client_id: "outbox-test".into(),
         credentials: None,
     };

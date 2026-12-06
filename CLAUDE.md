@@ -16,6 +16,11 @@ This Rust worker polls GitHub, GitLab, Bitbucket Cloud and Codeberg repositories
 
 [MESSAGE-FORMAT.md](MESSAGE-FORMAT.md) is the normative contract. It and the [JSON Schema](schemas/devevents.schema.json) come from [dev-events-mqtt at 2a476075978128e6038a15830ab4f2d4faffaff7](https://github.com/madrigal-eschat/dev-events-mqtt/tree/2a476075978128e6038a15830ab4f2d4faffaff7). Messages are structured CloudEvents 1.0 JSON. The event source identifies the provider and its hostname. By default, the subject is the canonical repository web URL.
 
+The `mqtt.topic_prefix` setting routes each event to `<prefix>/<service-host>`.
+The hostname comes from the canonical repository web URL. Existing configs
+can still use `mqtt.topic` for an exact topic. Persisted outbox
+rows retain their original destination when settings change.
+
 The worker saves reconciled state and the serialized outbox together. It retains outbox entries until MQTT QoS 1 acknowledges them. Retries use the same bytes and event ID. Consumers can deduplicate using the CloudEvent source and ID. Keep the SQLite database across restarts to retain cursors and pending events.
 
 ## Run locally

@@ -32,7 +32,7 @@ async fn github_polling() {
     let disabled_bind = occupied.local_addr().unwrap();
     let directory = tempdir().unwrap();
     let (_broker, port) = mqtt_broker(&directory).await;
-    let mut subscriber = Subscriber::connect(port, TOPIC).await;
+    let mut subscriber = Subscriber::connect(port, &format!("{TOPIC}/github.example")).await;
     let server = MockServer::start().await;
     let stage = Arc::new(AtomicUsize::new(0));
     github_fixture(&server, stage.clone()).await;
@@ -48,7 +48,7 @@ max_concurrent_refreshes = 1
 [mqtt]
 host = "127.0.0.1"
 port = {port}
-topic = "{TOPIC}"
+topic_prefix = "{TOPIC}"
 client_id = "github-e2e"
 [http]
 enabled = false

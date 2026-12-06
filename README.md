@@ -20,7 +20,7 @@ mosquitto -p 1883
 ```
 
 ```sh
-mosquitto_sub -h 127.0.0.1 -p 1883 -t dev-events -q 1
+mosquitto_sub -h 127.0.0.1 -p 1883 -t 'dev-events/#' -q 1
 ```
 
 Run the worker from the directory containing your configuration file:
@@ -40,12 +40,18 @@ Keep the top-level settings from the example and replace the sample provider blo
 | `database` | SQLite file for polling state and pending messages. Relative paths are resolved from the worker's current directory. Reuse the file across restarts. |
 | `max_concurrent_refreshes` | Maximum number of repositories being refreshed concurrently. |
 | `mqtt.host`, `mqtt.port` | Broker address and port. The worker uses plain MQTT over TCP. |
-| `mqtt.topic` | Topic to publish to. Subscribe to the same topic to receive events. |
+| `mqtt.topic_prefix` | Prefix for topics such as `dev-events/gitlab.example.org`. Subscribe to `dev-events/#` for all hosts. |
 | `mqtt.client_id` | MQTT client identifier. Use a distinct ID for each worker sharing a broker. |
 | `mqtt.username_env`, `mqtt.password_env` | Optional environment variable names for broker credentials. Set both together. |
 | `providers.key` | Unique, stable instance name. Keep it when editing an existing subscription so the worker can reuse its polling state. |
 | `providers.poll_interval_seconds` | Poll interval for the provider's repositories. |
 | `providers.token_env` | Environment variable name holding an API token. Set the variable in the environment of the worker process before starting it. |
+
+The hostname comes from the provider's canonical repository web URL, so
+GitHub publishes under `dev-events/github.com` even though its API uses
+`api.github.com`. The hostname excludes the URL port and path. An existing
+config can use `mqtt.topic` for an exact topic. Configure one of `topic_prefix`
+or `topic`.
 
 Add a separate `[[providers.repositories]]` block for each repository under that provider. Each block can set `subject` to a replacement HTTP(S) URL or `omit_subject = true` to leave it out. Use `omit_pr_fields` to omit any of `source_repo`, `source_branch`, `target_repo`, and `target_branch` from pull request events.
 
@@ -179,7 +185,7 @@ Scheduled polling continues whether or not webhooks are configured. Snapshot-bas
 
 ### Complete configuration with webhooks
 
-This example runs one publisher process with five provider instances and two repositories per instance. All instances publish to the same MQTT topic. Replace the sample repository paths and self-hosted GitLab URL, then set every environment variable named in the file before starting the worker.
+This example runs one publisher process with five provider instances and two repositories per instance. All instances share the same MQTT prefix, with a separate topic for each Git service hostname. Replace the sample repository paths and self-hosted GitLab URL, then set every environment variable named in the file before starting the worker.
 
 ```toml
 database = "publisher.sqlite3"
@@ -188,7 +194,7 @@ max_concurrent_refreshes = 4
 [mqtt]
 host = "127.0.0.1"
 port = 1883
-topic = "dev-events"
+topic_prefix = "dev-events"
 client_id = "hosted-git-publisher"
 
 [http]
