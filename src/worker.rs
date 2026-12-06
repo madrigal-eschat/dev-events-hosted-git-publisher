@@ -1,11 +1,16 @@
 //! Runs one polling task per canonical repository.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    cmp::Reverse,
+    collections::HashMap,
+    sync::{Arc, RwLock},
+    time::Duration,
+};
 
 use thiserror::Error;
 use time::OffsetDateTime;
 use tokio::{
-    sync::{Semaphore, mpsc},
+    sync::{Semaphore, mpsc, oneshot},
     task::{JoinError, JoinHandle, JoinSet},
     time::{Instant, sleep_until},
 };
@@ -67,7 +72,7 @@ pub struct Running {
 
 pub(crate) struct Registry {
     adapters: HashMap<String, Arc<dyn Adapter>>,
-    wakers: HashMap<RepoKey, mpsc::Sender<()>>,
+    wakers: RwLock<HashMap<RepoKey, mpsc::Sender<()>>>,
     shutdown: CancellationToken,
 }
 
@@ -77,7 +82,8 @@ impl Registry {
     }
 
     pub fn wake(&self, key: &RepoKey) -> Wake {
-        let Some(waker) = self.wakers.get(key) else {
+        let wakers = self.wakers.read().unwrap();
+        let Some(waker) = wakers.get(key) else {
             return Wake::Unknown;
         };
         if self.shutdown.is_cancelled() {
@@ -108,8 +114,7 @@ pub async fn start(config: Config, shutdown: CancellationToken) -> Result<Runnin
     let store = Store::open(config.database).await?;
     let permits = Arc::new(Semaphore::new(config.max_concurrent_refreshes));
     let mut adapters = HashMap::new();
-    let mut wakers = HashMap::new();
-    let mut tasks = Vec::new();
+    let mut subscriptions = Vec::new();
     for provider in config.providers {
         let adapter: Arc<dyn Adapter> = match provider.kind {
             Provider::Github => {
@@ -137,7 +142,18 @@ pub async fn start(config: Config, shutdown: CancellationToken) -> Result<Runnin
                 })?)
             }
         };
+        let mut explicit = HashMap::new();
+        let mut selectors = Vec::new();
         for repository in provider.repositories {
+            if let Some(namespace) = repository.namespace() {
+                selectors.push(Selector {
+                    namespace: namespace.to_owned(),
+                    repository,
+                    members: Vec::new(),
+                    retry: INITIAL_RETRY,
+                });
+                continue;
+            }
             let repo = tokio::select! {
                 biased;
                 _ = shutdown.cancelled() => return Err(Error::Shutdown),
@@ -147,42 +163,73 @@ pub async fn start(config: Config, shutdown: CancellationToken) -> Result<Runnin
                     source,
                 })?,
             };
-            let (wake_sender, wake) = mpsc::channel(1);
-            if wakers.insert(repo.key().clone(), wake_sender).is_some() {
+            let key = repo.key().clone();
+            if explicit.insert(key.clone(), (repo, repository)).is_some() {
                 return Err(Error::Duplicate {
                     instance: provider.key,
-                    id: repo.key().id.clone(),
+                    id: key.id,
                 });
             }
-            tasks.push(Poll {
-                repo,
-                repository,
-                wake,
-                adapter: adapter.clone(),
-                interval: Duration::from_secs(provider.poll_interval_seconds),
-                topic: config.mqtt.topic.clone(),
-                shutdown: shutdown.clone(),
-                store: store.clone(),
-                permits: permits.clone(),
-            });
         }
+        selectors.sort_by_key(|selector| Reverse(selector.namespace.matches('/').count()));
+        subscriptions.push(Subscriptions {
+            adapter: adapter.clone(),
+            interval: Duration::from_secs(provider.poll_interval_seconds),
+            explicit,
+            selectors,
+            active: HashMap::new(),
+        });
         adapters.insert(provider.key, adapter);
     }
-    let stop = shutdown.clone();
+
+    let registry = Arc::new(Registry {
+        adapters,
+        wakers: RwLock::default(),
+        shutdown,
+    });
+    let resources = PollResources {
+        topic: config.mqtt.topic.clone(),
+        store: store.clone(),
+        permits,
+        registry: registry.clone(),
+    };
+    let mut initial = JoinSet::new();
+    let mut discoveries = JoinSet::new();
+    for (provider, subscription) in subscriptions.iter().enumerate() {
+        for selector in 0..subscription.selectors.len() {
+            subscription.discover(&mut initial, &resources, provider, selector, Duration::ZERO);
+        }
+    }
+    while !initial.is_empty() {
+        let result = tokio::select! {
+            biased;
+            _ = registry.shutdown.cancelled() => return Err(Error::Shutdown),
+            result = initial.join_next() => result,
+        };
+        if let Some(result) = result {
+            let (provider, selector, result) = result?;
+            let subscription = &mut subscriptions[provider];
+            let delay = subscription.complete_discovery(selector, result).0;
+            subscription.discover(&mut discoveries, &resources, provider, selector, delay);
+        }
+    }
+
+    let mut polls = JoinSet::new();
+    for subscription in &mut subscriptions {
+        subscription.reconcile(&mut polls, &resources).await;
+    }
     let supervisor = tokio::spawn(async move {
         // Let complete observations finish committing before stopping the
         // publisher. Unacknowledged rows remain queued for the next startup.
         let publisher_shutdown = CancellationToken::new();
         let mut publisher =
             tokio::spawn(outbox::run(store, config.mqtt, publisher_shutdown.clone()));
-        let mut polls = JoinSet::new();
-        for task in tasks {
-            polls.spawn(task.run());
-        }
+        let stop = &resources.registry.shutdown;
         let mut failure = None;
         let mut publisher_finished = false;
-        while !polls.is_empty() {
+        while !stop.is_cancelled() {
             tokio::select! {
+                _ = stop.cancelled() => break,
                 result = &mut publisher, if !publisher_finished => {
                     publisher_finished = true;
                     if let Err(error) = result {
@@ -190,12 +237,34 @@ pub async fn start(config: Config, shutdown: CancellationToken) -> Result<Runnin
                     }
                     stop.cancel();
                 }
-                result = polls.join_next() => {
-                    if let Some(Err(error)) = result {
+                Some(result) = polls.join_next(), if !polls.is_empty() => {
+                    if let Err(error) = result {
                         failure.get_or_insert(error);
                         stop.cancel();
                     }
                 }
+                Some(result) = discoveries.join_next(), if !discoveries.is_empty() => {
+                    match result {
+                        Ok((provider, selector, result)) => {
+                            let subscription = &mut subscriptions[provider];
+                            let (delay, changed) = subscription.complete_discovery(selector, result);
+                            subscription.discover(&mut discoveries, &resources, provider, selector, delay);
+                            if changed {
+                                subscription.reconcile(&mut polls, &resources).await;
+                            }
+                        }
+                        Err(error) => {
+                            failure.get_or_insert(error);
+                            stop.cancel();
+                        }
+                    }
+                }
+            }
+        }
+        discoveries.abort_all();
+        while let Some(result) = polls.join_next().await {
+            if let Err(error) = result {
+                failure.get_or_insert(error);
             }
         }
         publisher_shutdown.cancel();
@@ -205,13 +274,193 @@ pub async fn start(config: Config, shutdown: CancellationToken) -> Result<Runnin
         failure.map_or(Ok(()), |error| Err(Error::Task(error)))
     });
     Ok(Running {
-        registry: Arc::new(Registry {
-            adapters,
-            wakers,
-            shutdown,
-        }),
+        registry,
         supervisor,
     })
+}
+
+struct PollResources {
+    topic: String,
+    store: Store,
+    permits: Arc<Semaphore>,
+    registry: Arc<Registry>,
+}
+
+type DiscoveryResult = (usize, usize, Result<Vec<Repo>, http::Error>);
+
+struct Selector {
+    namespace: String,
+    repository: RepositoryConfig,
+    members: Vec<Repo>,
+    retry: Duration,
+}
+
+struct ActivePoll {
+    repo: Repo,
+    selector: Option<usize>,
+    shutdown: CancellationToken,
+    finished: oneshot::Receiver<()>,
+}
+
+struct Subscriptions {
+    adapter: Arc<dyn Adapter>,
+    interval: Duration,
+    explicit: HashMap<RepoKey, (Repo, RepositoryConfig)>,
+    selectors: Vec<Selector>,
+    active: HashMap<RepoKey, ActivePoll>,
+}
+
+impl Subscriptions {
+    fn discover(
+        &self,
+        tasks: &mut JoinSet<DiscoveryResult>,
+        resources: &PollResources,
+        provider: usize,
+        selector: usize,
+        delay: Duration,
+    ) {
+        let adapter = self.adapter.clone();
+        let permits = resources.permits.clone();
+        let namespace = self.selectors[selector].namespace.clone();
+        let deadline = Instant::now().checked_add(delay);
+        tasks.spawn(async move {
+            wait_until(deadline).await;
+            let _permit = permits
+                .acquire()
+                .await
+                .expect("refresh semaphore is never closed");
+            (provider, selector, adapter.discover(&namespace).await)
+        });
+    }
+
+    fn complete_discovery(
+        &mut self,
+        selector: usize,
+        result: Result<Vec<Repo>, http::Error>,
+    ) -> (Duration, bool) {
+        let selector = &mut self.selectors[selector];
+        match result {
+            Ok(members) => {
+                selector.members = members;
+                selector.retry = INITIAL_RETRY;
+                (self.interval, true)
+            }
+            Err(error) => {
+                tracing::warn!(namespace = %selector.namespace, %error, "repository discovery failed");
+                let delay = selector.retry.max(retry_after(&error));
+                selector.retry = (selector.retry * 2).min(MAX_RETRY);
+                (delay, false)
+            }
+        }
+    }
+
+    async fn reconcile(&mut self, polls: &mut JoinSet<()>, resources: &PollResources) {
+        let mut desired: HashMap<_, _> = self
+            .explicit
+            .iter()
+            .map(|(key, (repo, config))| (key.clone(), (repo, config, None)))
+            .collect();
+        for (index, selector) in self.selectors.iter().enumerate() {
+            for repo in &selector.members {
+                let policy = wildcard_policy(&self.selectors, index, repo);
+                let candidate = (repo, &self.selectors[policy].repository, Some(policy));
+                desired
+                    .entry(repo.key().clone())
+                    .and_modify(|current| {
+                        // Listings can disagree during a transfer. Keep the narrowest
+                        // known wildcard policy until the listings agree.
+                        if current.2.is_some_and(|previous| policy < previous) {
+                            *current = candidate;
+                        }
+                    })
+                    .or_insert(candidate);
+            }
+        }
+
+        let retiring: Vec<_> = {
+            let mut wakers = resources.registry.wakers.write().unwrap();
+            self.active
+                .extract_if(|key, active| {
+                    if desired.get(key).is_some_and(|(repo, _, selector)| {
+                        active.selector == *selector
+                            && active.repo.path() == repo.path()
+                            && active.repo.web_url() == repo.web_url()
+                    }) {
+                        desired.remove(key);
+                        false
+                    } else {
+                        wakers.remove(key);
+                        active.shutdown.cancel();
+                        true
+                    }
+                })
+                .map(|(_, active)| active.finished)
+                .collect()
+        };
+
+        // A poll may be committing a complete observation after cancellation.
+        for finished in retiring {
+            let _ = finished.await;
+        }
+        if resources.registry.shutdown.is_cancelled() {
+            return;
+        }
+        let mut wakers = resources.registry.wakers.write().unwrap();
+        for (key, (repo, repository, selector)) in desired {
+            let (sender, wake) = mpsc::channel(1);
+            let (finished, completion) = oneshot::channel();
+            let shutdown = resources.registry.shutdown.child_token();
+            let poll = Poll {
+                repo: repo.clone(),
+                repository: repository.clone(),
+                adapter: self.adapter.clone(),
+                interval: self.interval,
+                topic: resources.topic.clone(),
+                store: resources.store.clone(),
+                permits: resources.permits.clone(),
+                shutdown: shutdown.clone(),
+                wake,
+            };
+            polls.spawn(async move {
+                poll.run().await;
+                let _ = finished.send(());
+            });
+            wakers.insert(key.clone(), sender);
+            self.active.insert(
+                key,
+                ActivePoll {
+                    repo: repo.clone(),
+                    selector,
+                    shutdown,
+                    finished: completion,
+                },
+            );
+        }
+    }
+}
+
+fn wildcard_policy(selectors: &[Selector], listing: usize, repo: &Repo) -> usize {
+    let Some(path) = repo.namespace_path() else {
+        return listing;
+    };
+    // A parent listing is enough to establish membership. Apply the policy
+    // for the canonical subgroup even before its own listing sees the project.
+    selectors[..listing]
+        .iter()
+        .position(|selector| {
+            let namespace = &selector.namespace;
+            path.get(..namespace.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(namespace))
+                && path.as_bytes().get(namespace.len()) == Some(&b'/')
+        })
+        .unwrap_or(listing)
+}
+
+fn retry_after(error: &http::Error) -> Duration {
+    match error {
+        http::Error::Retryable { retry_after, .. } => retry_after.unwrap_or_default(),
+        _ => Duration::ZERO,
+    }
 }
 
 struct Poll {
@@ -287,10 +536,7 @@ impl Poll {
         ] {
             if let Some(error) = error {
                 tracing::warn!(repo = ?key, stream, %error, "repository stream refresh failed");
-                let delay = match error {
-                    http::Error::Retryable { retry_after, .. } => retry_after.unwrap_or_default(),
-                    _ => Duration::ZERO,
-                };
+                let delay = self::retry_after(error);
                 retry_after = Some(retry_after.unwrap_or(Duration::ZERO).max(delay));
             }
         }
@@ -340,7 +586,11 @@ impl Poll {
 }
 
 async fn wait(delay: Duration) {
-    if let Some(deadline) = Instant::now().checked_add(delay) {
+    wait_until(Instant::now().checked_add(delay)).await;
+}
+
+async fn wait_until(deadline: Option<Instant>) {
+    if let Some(deadline) = deadline {
         sleep_until(deadline).await;
     } else {
         std::future::pending::<()>().await;
@@ -362,6 +612,77 @@ mod tests {
     use super::*;
     use crate::domain::RepoState;
 
+    #[tokio::test]
+    async fn empty_wildcard_starts_without_resolving_a_literal_repository() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+        let server = MockServer::start().await;
+        Mock::given(path("/orgs/test/repos"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut config = Config::parse(include_str!("../config.example.toml"), |_| None).unwrap();
+        config.database = ":memory:".into();
+        config.providers.truncate(1);
+        let provider = &mut config.providers[0];
+        provider.api_base = url::Url::parse(&server.uri()).unwrap();
+        provider.repositories.truncate(1);
+        provider.repositories[0].path = "test/*".into();
+
+        let shutdown = CancellationToken::new();
+        let running = start(config, shutdown.clone()).await.unwrap();
+        shutdown.cancel();
+        running.wait().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_initial_subgroup_discovery_keeps_members_from_a_complete_parent() {
+        use serde_json::json;
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+        let server = MockServer::start().await;
+        Mock::given(path("/groups/engineering/projects"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"id": 1, "web_url": "https://git.example/forge/Engineering/Platform/private", "path_with_namespace": "Engineering/Platform/private"},
+                {"id": 2, "web_url": "https://git.example/forge/Engineering/Platform-tools/public", "path_with_namespace": "Engineering/Platform-tools/public"}
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/groups/engineering%2Fplatform/projects"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut config = Config::parse(include_str!("../config.example.toml"), |_| None).unwrap();
+        config.database = ":memory:".into();
+        config.providers.truncate(1);
+        let provider = &mut config.providers[0];
+        provider.kind = Provider::Gitlab;
+        provider.api_base = url::Url::parse(&server.uri()).unwrap();
+        let mut broad = provider.repositories[0].clone();
+        broad.path = "engineering/*".into();
+        let mut nested = broad.clone();
+        nested.path = "engineering/platform/*".into();
+        nested.omit_subject = true;
+        provider.repositories = vec![broad, nested];
+        let key = |id: &str| RepoKey {
+            provider: provider.kind,
+            instance: provider.key.clone(),
+            id: id.into(),
+        };
+        let (private, public) = (key("1"), key("2"));
+
+        let shutdown = CancellationToken::new();
+        let running = start(config, shutdown.clone()).await.unwrap();
+        let routes = (running.wake(&private), running.wake(&public));
+        shutdown.cancel();
+        running.wait().await.unwrap();
+        assert_eq!(routes, (Wake::Queued, Wake::Queued));
+    }
+
     struct BlockedAdapter(tokio::sync::Notify);
 
     #[async_trait::async_trait]
@@ -373,6 +694,89 @@ mod tests {
         async fn refresh(&self, _: &Repo, _: &RepoState) -> Refresh {
             self.0.notify_one();
             std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_and_canonical_subgroup_policies_override_a_parent_listing() {
+        let config = Config::parse(include_str!("../config.example.toml"), |_| None).unwrap();
+        let repository = config.providers[0].repositories[0].clone();
+        let project = |id: &str, path: &str| {
+            Repo::new(
+                RepoKey {
+                    provider: Provider::Gitlab,
+                    instance: "test".into(),
+                    id: id.into(),
+                },
+                url::Url::parse(&format!("https://git.example/forge/{path}")).unwrap(),
+                id.into(),
+            )
+            .unwrap()
+            .with_namespace_path(Some(path.into()))
+        };
+        let explicit = project("1", "Engineering/Platform/explicit");
+        let nested = project("2", "Engineering/Platform/nested");
+        let sibling = project("3", "Engineering/Platform-tools/sibling");
+        let selector = |namespace: &str| Selector {
+            namespace: namespace.into(),
+            repository: repository.clone(),
+            members: Vec::new(),
+            retry: INITIAL_RETRY,
+        };
+        let mut subscriptions = Subscriptions {
+            adapter: Arc::new(BlockedAdapter(tokio::sync::Notify::new())),
+            interval: Duration::from_secs(30),
+            explicit: HashMap::from([(
+                explicit.key().clone(),
+                (explicit.clone(), repository.clone()),
+            )]),
+            selectors: vec![
+                selector("engineering/platform/inner"),
+                selector("engineering/platform"),
+                selector("engineering"),
+            ],
+            active: HashMap::new(),
+        };
+        subscriptions.complete_discovery(0, Ok(vec![]));
+        subscriptions.complete_discovery(1, Ok(vec![]));
+        subscriptions.complete_discovery(
+            2,
+            Ok(vec![explicit.clone(), nested.clone(), sibling.clone()]),
+        );
+        let shutdown = CancellationToken::new();
+        let resources = PollResources {
+            topic: config.mqtt.topic,
+            store: Store::open(":memory:").await.unwrap(),
+            permits: Arc::new(Semaphore::new(1)),
+            registry: Arc::new(Registry {
+                adapters: HashMap::new(),
+                wakers: RwLock::default(),
+                shutdown: shutdown.clone(),
+            }),
+        };
+        let mut polls = JoinSet::new();
+        subscriptions.reconcile(&mut polls, &resources).await;
+        assert_eq!(subscriptions.active.len(), 3);
+        assert_eq!(subscriptions.active[explicit.key()].selector, None);
+        assert_eq!(subscriptions.active[nested.key()].selector, Some(1));
+        assert_eq!(subscriptions.active[sibling.key()].selector, Some(2));
+
+        let transferred = project("2", "Engineering/Platform/Inner/nested");
+        subscriptions.complete_discovery(1, Ok(vec![nested.clone()]));
+        subscriptions.complete_discovery(
+            2,
+            Ok(vec![explicit.clone(), transferred.clone(), sibling.clone()]),
+        );
+        subscriptions.reconcile(&mut polls, &resources).await;
+        assert_eq!(subscriptions.active[nested.key()].selector, Some(0));
+        assert_eq!(
+            subscriptions.active[nested.key()].repo.web_url(),
+            transferred.web_url()
+        );
+
+        shutdown.cancel();
+        while let Some(result) = polls.join_next().await {
+            result.unwrap();
         }
     }
 

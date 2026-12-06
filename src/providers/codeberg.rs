@@ -48,6 +48,26 @@ pub struct Codeberg {
 }
 
 impl Codeberg {
+    fn canonical_repo(&self, repo: Repository, fallback_path: Option<&str>) -> Result<Repo, Error> {
+        let path = repo
+            .full_name
+            .as_deref()
+            .or(fallback_path)
+            .ok_or_else(|| Error::permanent("missing Codeberg canonical repository path"))?;
+        self.endpoint(path, &[])?;
+        let web_url = Url::parse(&repo.html_url)
+            .map_err(|_| Error::permanent("malformed Codeberg repository URL"))?;
+        Repo::new(
+            RepoKey {
+                provider: Provider::Codeberg,
+                instance: self.instance.clone(),
+                id: repo.id.to_string(),
+            },
+            web_url,
+            path.to_owned(),
+        )
+    }
+
     pub fn new(config: &ProviderConfig) -> Result<Self, Error> {
         let mut headers = HeaderMap::new();
         if let Some(token) = &config.token {
@@ -365,19 +385,25 @@ impl Adapter for Codeberg {
 
     async fn resolve(&self, path: &str) -> Result<Repo, Error> {
         let repo: Repository = self.http.get(self.endpoint(path, &[])?).await?;
-        let path = repo.full_name.as_deref().unwrap_or(path);
-        self.endpoint(path, &[])?;
-        let web_url = Url::parse(&repo.html_url)
-            .map_err(|_| Error::permanent("malformed Codeberg repository URL"))?;
-        Repo::new(
-            RepoKey {
-                provider: Provider::Codeberg,
-                instance: self.instance.clone(),
-                id: repo.id.to_string(),
-            },
-            web_url,
-            path.to_owned(),
-        )
+        self.canonical_repo(repo, Some(path))
+    }
+
+    async fn discover(&self, namespace: &str) -> Result<Vec<Repo>, Error> {
+        if namespace.contains('/') {
+            return Err(Error::configuration(
+                "expected a single repository namespace slug",
+            ));
+        }
+        let url = self.http.endpoint(&["orgs", namespace, "repos"])?;
+        let repos = self
+            .http
+            .pages::<Repository>(url, FORGEJO, |_| false)
+            .await?
+            .items;
+        repos
+            .into_iter()
+            .map(|repo| self.canonical_repo(repo, None))
+            .collect()
     }
 
     async fn refresh(&self, repo: &Repo, previous: &RepoState) -> Refresh {

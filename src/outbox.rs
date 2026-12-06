@@ -100,7 +100,7 @@ impl Session {
             .publish(&row.topic, QoS::AtLeastOnce, false, row.payload.clone())
             .await?;
         let mut tracker = PublishAck::default();
-        while !tracker.observe(self.events.poll().await?) {}
+        while !tracker.observe(self.events.poll().await.map_err(Box::new)?) {}
         Ok(())
     }
 }
@@ -110,7 +110,7 @@ enum PublishError {
     #[error("could not enqueue MQTT PUBLISH")]
     Queue(#[from] rumqttc::ClientError),
     #[error("MQTT connection failed: {0}")]
-    Connection(#[from] rumqttc::ConnectionError),
+    Connection(#[from] Box<rumqttc::ConnectionError>),
 }
 
 #[derive(Default)]

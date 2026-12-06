@@ -56,6 +56,12 @@ pub struct RepositoryConfig {
     pub omit_pr_fields: BTreeSet<PrField>,
 }
 
+impl RepositoryConfig {
+    pub fn namespace(&self) -> Option<&str> {
+        self.path.strip_suffix("/*")
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
 #[serde(rename_all = "snake_case")]
 pub enum PrField {
@@ -249,11 +255,28 @@ impl RawProvider {
         if api_base.query().is_some() || api_base.fragment().is_some() {
             return Err(invalid("api_base cannot contain a query or a fragment"));
         }
-        let repositories = self
+        let repositories: Vec<RepositoryConfig> = self
             .repositories
             .into_iter()
             .map(RawRepository::validate)
             .collect::<Result<_, _>>()?;
+        let mut namespaces = BTreeSet::new();
+        for repository in &repositories {
+            if !repository.path.contains('*') {
+                continue;
+            }
+            let namespace = repository
+                .namespace()
+                .filter(|name| {
+                    !name.contains('*')
+                        && (self.kind == Provider::Gitlab || !name.contains('/'))
+                        && name.split('/').all(|part| !matches!(part, "." | ".."))
+                })
+                .ok_or_else(|| invalid("wildcard must be a final /* after a provider namespace"))?;
+            if !namespaces.insert(namespace.to_ascii_lowercase()) {
+                return Err(invalid("duplicate repository wildcard within a provider"));
+            }
+        }
         let token = self
             .token_env
             .as_deref()

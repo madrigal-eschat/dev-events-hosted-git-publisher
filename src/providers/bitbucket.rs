@@ -29,6 +29,30 @@ pub struct Bitbucket {
 }
 
 impl Bitbucket {
+    fn canonical_repo(&self, repo: Repository, fallback_path: Option<&str>) -> Result<Repo, Error> {
+        let path = repo
+            .full_name
+            .as_deref()
+            .or(fallback_path)
+            .ok_or_else(|| Error::permanent("missing Bitbucket canonical repository path"))?;
+        self.endpoint(path, &[])?;
+        let html = repo
+            .links
+            .html
+            .ok_or_else(|| Error::permanent("missing Bitbucket repository URL"))?;
+        let web_url = Url::parse(&html.href)
+            .map_err(|_| Error::permanent("malformed Bitbucket repository URL"))?;
+        Repo::new(
+            RepoKey {
+                provider: Provider::Bitbucket,
+                instance: self.instance.clone(),
+                id: repo.uuid,
+            },
+            web_url,
+            path.to_owned(),
+        )
+    }
+
     pub fn new(config: &ProviderConfig) -> Result<Self, Error> {
         let mut headers = HeaderMap::new();
         if let Some(token) = &config.token {
@@ -143,23 +167,26 @@ impl Adapter for Bitbucket {
             .http
             .get::<Repository>(self.endpoint(path, &[])?)
             .await?;
-        let path = repo.full_name.as_deref().unwrap_or(path);
-        self.endpoint(path, &[])?;
-        let html = repo
-            .links
-            .html
-            .ok_or_else(|| Error::permanent("missing Bitbucket repository URL"))?;
-        let web_url = Url::parse(&html.href)
-            .map_err(|_| Error::permanent("malformed Bitbucket repository URL"))?;
-        Repo::new(
-            RepoKey {
-                provider: Provider::Bitbucket,
-                instance: self.instance.clone(),
-                id: repo.uuid,
-            },
-            web_url,
-            path.to_owned(),
-        )
+        self.canonical_repo(repo, Some(path))
+    }
+
+    async fn discover(&self, namespace: &str) -> Result<Vec<Repo>, Error> {
+        if namespace.contains('/') {
+            return Err(Error::configuration(
+                "expected a single repository namespace slug",
+            ));
+        }
+        let mut url = self.http.endpoint(&["repositories", namespace])?;
+        url.query_pairs_mut().append_pair("pagelen", "100");
+        let repos = self
+            .http
+            .pages::<Repository>(url, VALUES, |_| false)
+            .await?
+            .items;
+        repos
+            .into_iter()
+            .map(|repo| self.canonical_repo(repo, None))
+            .collect()
     }
 
     async fn refresh(&self, repo: &Repo, previous: &RepoState) -> Refresh {

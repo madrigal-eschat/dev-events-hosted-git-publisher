@@ -554,3 +554,6 @@ path = "alias/project"
 
 #[path = "fixtures/continuity.rs"]
 mod continuity;
+
+#[path = "fixtures/wildcard.rs"]
+mod wildcard;
