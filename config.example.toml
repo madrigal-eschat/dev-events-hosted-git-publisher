@@ -1,3 +1,7 @@
+# Copy to ~/.config/dev-events/hosted-git-publisher.toml (or
+# $XDG_CONFIG_HOME/dev-events/hosted-git-publisher.toml), the default path,
+# or pass another file with --config PATH.
+# A relative database path resolves against the working directory.
 database = "publisher.sqlite3"
 max_concurrent_refreshes = 4
 
