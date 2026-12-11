@@ -10,8 +10,11 @@ From the repository checkout, install the worker and prepare a configuration fil
 
 ```sh
 cargo install --locked --path .
-cp config.example.toml publisher.toml
+mkdir -p ~/.config/dev-events
+cp config.example.toml ~/.config/dev-events/hosted-git-publisher.toml
 ```
+
+Without `--config`, the worker reads `$XDG_CONFIG_HOME/dev-events/hosted-git-publisher.toml`, or `~/.config/dev-events/hosted-git-publisher.toml` when `XDG_CONFIG_HOME` is unset. Pass `--config PATH` to use another file. A relative `database` path resolves against the working directory, not the configuration file.
 
 Ensure Cargo's binary directory, usually `$HOME/.cargo/bin`, is on your `PATH`. Start a local broker in one terminal and subscribe in another:
 
@@ -23,10 +26,10 @@ mosquitto -p 1883
 mosquitto_sub -h 127.0.0.1 -p 1883 -t 'dev-events/#' -q 1
 ```
 
-Run the worker from the directory containing your configuration file:
+Run the worker:
 
 ```sh
-dev-events-hosted-git-publisher --config publisher.toml
+dev-events-hosted-git-publisher
 ```
 
 The [example configuration](config.example.toml) polls a public GitHub repository every five minutes and keeps the HTTP listener off. The first successful poll records a baseline without publishing historical events. To see an event on demand, configure a repository you control, let its first poll finish, then push a commit or open a pull request. Stop the worker with Ctrl+C.
@@ -323,7 +326,7 @@ path = "my-owner/service"
 path = "my-owner/tools"
 ```
 
-Save this as `publisher.toml` and start it with `dev-events-hosted-git-publisher --config publisher.toml`. In this example the worker listens on loopback. A reverse proxy on the same machine can forward requests from the public HTTPS endpoint to port 8080.
+Save this as `~/.config/dev-events/hosted-git-publisher.toml` and start it with `dev-events-hosted-git-publisher`. In this example the worker listens on loopback. A reverse proxy on the same machine can forward requests from the public HTTPS endpoint to port 8080.
 
 For each listed repository, create a webhook in the hosting service and use the secret from its provider instance's `webhook_secret_env` variable. For this example, the resulting webhooks are:
 
